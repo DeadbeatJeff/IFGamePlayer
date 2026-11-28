@@ -241,7 +241,7 @@ def train_agent():
                 except Exception:
                     pass
 
-            epsilon = get_epsilon(episode)
+            epsilon = get_epsilon(episode - start_episode)
             recent_actions = deque(maxlen=4)
             episode_rooms = set()
             step = 0

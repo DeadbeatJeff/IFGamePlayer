@@ -1,0 +1,281 @@
+# Best Score: 75 (Episode 1294037)
+drop jewelry
+fee
+east
+south
+in
+drop bottle
+light lamp
+take all
+put food down
+pour water
+take all
+get rod
+foe
+drop bottle
+out
+catch bird
+down
+down
+south
+open grate with keys
+plugh
+take bottle
+down
+pour water
+open grate with keys
+get in grate
+open grate with keys
+west
+up
+unlock grate
+pour oil
+plover
+take bottle
+down
+down
+south
+open grate with keys
+get in grate
+west
+west
+west
+up
+west
+west
+plover
+take bottle
+down
+west
+east
+unlock grate
+down
+fie
+nw
+east
+west
+east
+up
+west
+se
+unlock grate
+down
+west
+east
+west
+get silver
+down
+west
+foo
+nw
+unlock grate
+down
+west
+look
+east
+west
+east
+fee
+pour oil
+drop coins
+down
+up
+west
+east
+west
+get diamonds
+down
+se
+unlock grate
+down
+west
+look
+east
+west
+east
+get diamonds
+down
+south
+ne
+east
+west
+east
+put lantern down
+drop lamp
+take lantern
+get silver
+down
+south
+ne
+east
+west
+east
+get jewelry
+down
+south
+ne
+east
+west
+east
+north
+south
+ne
+in
+east
+north
+south
+ne
+ne
+in
+east
+xyzzy
+take bottle
+pour oil
+drop coins
+down
+south
+ne
+look
+south
+drop cage
+down
+ne
+north
+ne
+get bottle
+down
+se
+in
+south
+ne
+fee
+nw
+sw
+fie
+nw
+unlock grate
+down
+north
+north
+say fee
+pour oil
+say fee
+nw
+fie
+nw
+unlock grate
+down
+unlock grate
+put all down
+drop lamp
+light lamp
+take all
+say fee
+say fee
+wave rod
+put all down
+say fee
+east
+fie
+east
+get bird
+fee
+look
+say fee
+east
+fie
+east
+pour oil
+sw
+xyzzy
+north
+get lamp
+fee
+fill bottle
+in
+fie
+fill bottle
+fee
+east
+fie
+east
+get in house
+in
+fie
+fill bottle
+fee
+drop silver
+fee
+get keys
+in
+plugh
+north
+get gold
+fee
+pour oil
+drop diamonds
+in
+get in house
+up
+down
+get gold
+fee
+in
+fie
+east
+get in house
+in
+drop silver
+fee
+foe
+fill bottle
+fee
+get gold
+fee
+get keys
+in
+get bird
+get bottle
+fee
+fee
+nw
+get jewelry
+fee
+pour water
+sw
+pour oil
+fee
+in
+drop gold
+in
+on
+in
+drop bottle
+fee
+plover
+west
+south
+on
+in
+on
+plugh
+west
+on
+in
+on
+on
+in
+on
+in
+drop gold
+fee
+get bottle
+get bottle
+in
+on
+fee
+fie
+in
+foo
+east
+take egg
