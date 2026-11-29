@@ -17,9 +17,9 @@ SAVE_EVERY_EPISODES = 2500
 GAMMA = 0.99
 LEARNING_RATE = 0.15
 
-EPS_START = 1.0
+EPS_START = 0.30
 EPS_END = 0.05
-EPS_DECAY_EPISODES = 200_000
+EPS_DECAY_EPISODES = 250_000
 
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",

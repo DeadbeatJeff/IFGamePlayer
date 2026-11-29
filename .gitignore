@@ -40,4 +40,7 @@ Thumbs.db
 *.z6
 
 # GZip Files
-.gz
+*.gz
+
+# Log files
+*.log
