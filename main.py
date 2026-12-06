@@ -1,4 +1,5 @@
 import gzip
+import math
 import os
 import pickle
 import random
@@ -11,15 +12,17 @@ ROM_PATH = "advent.z5"
 CHECKPOINT_FILE = "advent_q_checkpoint.pkl.gz"
 WALKTHROUGH_FILE = "best_walkthrough.txt"
 
-ADDITIONAL_EPISODES = 1_000_000  # Runs this many MORE episodes every time you launch
+ADDITIONAL_EPISODES = 1_000_000
 SAVE_EVERY_EPISODES = 2500
 
 GAMMA = 0.99
 LEARNING_RATE = 0.15
 
-EPS_START = 0.30
+EPS_START = 0.25
 EPS_END = 0.05
 EPS_DECAY_EPISODES = 250_000
+
+MAX_FRONTIER_CHECKPOINTS = 150
 
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",
@@ -27,24 +30,35 @@ FALLBACK_ACTIONS = [
     "look", "inventory", "score",
     "get keys", "get lamp", "get food", "get bottle", "get cage", "get rod",
     "get bird", "get gold", "get diamonds", "get silver", "get jewelry", "get coins",
-    "on", "light lamp", "unlock grate", "open grate", "catch bird", "free bird",
+    "get axe", "get trident", "get eggs", "get emerald", "get pyramid",
+    "get platinum", "get vase", "get pillow", "get rug", "get spices",
+    "get chain", "get chest", "get pearl", "get magazine", "get batteries",
+    "on", "off", "light lamp", "extinguish lamp",
+    "unlock grate", "open grate", "catch bird", "free bird",
+    "throw axe", "attack dwarf", "kill dwarf",
+    "open clam", "open oyster", "feed bear", "unlock chain", "get bear",
     "xyzzy", "plugh", "plover", "fee", "fie", "foe", "foo",
     "wave rod", "pour water", "pour oil", "fill bottle",
     "drop keys", "drop lamp", "drop food", "drop bottle", "drop cage", "drop rod",
-    "drop bird", "drop gold", "drop diamonds", "drop silver", "drop jewelry", "drop coins"
+    "drop bird", "drop gold", "drop diamonds", "drop silver", "drop jewelry", "drop coins",
+    "drop axe", "drop trident", "drop eggs", "drop emerald", "drop pyramid",
+    "drop platinum", "drop vase", "drop pillow", "drop rug", "drop spices",
+    "drop chain", "drop chest", "drop pearl", "drop magazine"
 ]
 
 q_table = defaultdict(float)
-# Stores tuples of (z_machine_state, obs_text, score) so Go-Explore restores cleanly
+# Each entry: (z_machine_state, obs_text, score, state_key)
 state_checkpoint_buffer = []
 state_checkpoint_keys = set()
+checkpoint_visit_counts = defaultdict(int)
+visited_state_keys = set()
 action_cache = {}
 
 
-def get_epsilon(episode):
-    if episode >= EPS_DECAY_EPISODES:
+def get_epsilon(session_episode):
+    if session_episode >= EPS_DECAY_EPISODES:
         return EPS_END
-    return EPS_START - (EPS_START - EPS_END) * (episode / EPS_DECAY_EPISODES)
+    return EPS_START - (EPS_START - EPS_END) * (session_episode / EPS_DECAY_EPISODES)
 
 
 def extract_obs_text(obs):
@@ -75,7 +89,7 @@ def get_current_score(env, obs_text, step_score, fallback_score):
 
 
 def get_inventory_signature(env):
-    """Distinguishes identical rooms when holding different key items."""
+    """Preserves exact state_key compatibility with existing Q-table."""
     if not hasattr(env, "get_inventory"):
         return ""
     try:
@@ -135,7 +149,28 @@ def _state_to_bytes_key(state_obj):
     return str(state_obj).encode("utf-8", errors="ignore")
 
 
-def record_checkpoint(env, obs_text, score, force=False):
+def select_frontier_checkpoint():
+    """Prefers high-score, under-explored Go-Explore snapshots over stale early ones."""
+    if not state_checkpoint_buffer:
+        return None
+
+    weights = []
+    for entry in state_checkpoint_buffer:
+        # Handle both legacy 3-tuples and new 4-tuples seamlessly
+        score = entry[2] if len(entry) >= 3 else 0
+        s_key = entry[3] if len(entry) >= 4 else get_room_key(entry[1])
+        visits = checkpoint_visit_counts[s_key]
+        score_weight = max(1.0, (score / 25.0) ** 2)
+        novelty_weight = 1.0 / math.sqrt(1.0 + visits)
+        weights.append(score_weight * novelty_weight)
+
+    chosen = random.choices(state_checkpoint_buffer, weights=weights, k=1)[0]
+    s_key = chosen[3] if len(chosen) >= 4 else get_room_key(chosen[1])
+    checkpoint_visit_counts[s_key] += 1
+    return chosen
+
+
+def record_checkpoint(env, obs_text, score, state_key, force=False):
     if not hasattr(env, "get_state"):
         return
     try:
@@ -146,17 +181,31 @@ def record_checkpoint(env, obs_text, score, force=False):
     state_bytes_key = _state_to_bytes_key(current_state)
 
     if state_bytes_key not in state_checkpoint_keys:
-        if len(state_checkpoint_buffer) >= 75 and not force:
-            return
-        state_checkpoint_buffer.append((current_state, obs_text, score))
+        if len(state_checkpoint_buffer) >= MAX_FRONTIER_CHECKPOINTS and not force:
+            # Evict the lowest-scoring snapshot if the new one has a strictly higher score
+            min_idx = min(
+                range(len(state_checkpoint_buffer)),
+                key=lambda i: state_checkpoint_buffer[i][2],
+            )
+            if score > state_checkpoint_buffer[min_idx][2]:
+                evicted = state_checkpoint_buffer.pop(min_idx)
+                state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
+            else:
+                return
+
+        state_checkpoint_buffer.append((current_state, obs_text, score, state_key))
         state_checkpoint_keys.add(state_bytes_key)
-        if len(state_checkpoint_buffer) > 75:
-            old_state, _, _ = state_checkpoint_buffer.pop(0)
-            state_checkpoint_keys.discard(_state_to_bytes_key(old_state))
+
+        if len(state_checkpoint_buffer) > MAX_FRONTIER_CHECKPOINTS:
+            min_idx = min(
+                range(len(state_checkpoint_buffer)),
+                key=lambda i: state_checkpoint_buffer[i][2],
+            )
+            old_entry = state_checkpoint_buffer.pop(min_idx)
+            state_checkpoint_keys.discard(_state_to_bytes_key(old_entry[0]))
 
 
 def save_training_state(filepath, episode, visited_rooms, global_best_score):
-    """Atomically saves Q-table, Go-Explore snapshots, and progress to disk."""
     payload = {
         "episode": episode,
         "q_table": dict(q_table),
@@ -171,8 +220,7 @@ def save_training_state(filepath, episode, visited_rooms, global_best_score):
 
 
 def load_training_state(filepath):
-    """Loads saved Q-table and Go-Explore snapshots if available."""
-    global q_table, state_checkpoint_buffer, state_checkpoint_keys
+    global q_table, state_checkpoint_buffer, state_checkpoint_keys, visited_state_keys
 
     if not os.path.exists(filepath):
         return 0, set(), 0
@@ -181,6 +229,7 @@ def load_training_state(filepath):
         payload = pickle.load(f)
 
     q_table = defaultdict(float, payload.get("q_table", {}))
+    visited_state_keys = {k[0] for k in q_table.keys()}
     state_checkpoint_buffer = payload.get("state_checkpoint_buffer", [])
     state_checkpoint_keys = {
         _state_to_bytes_key(entry[0]) for entry in state_checkpoint_buffer
@@ -221,7 +270,7 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            current_max_steps = min(800, 300 + max(0, global_best_score) * 10)
+            current_max_steps = min(1000, 350 + max(0, global_best_score) * 10)
 
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
@@ -231,19 +280,20 @@ def train_agent():
             action_history = []
             restored_from_snapshot = False
 
-            if state_checkpoint_buffer and random.random() < 0.35:
-                saved_state, saved_obs, saved_score = random.choice(state_checkpoint_buffer)
-                try:
-                    env.set_state(saved_state)
-                    obs_text = saved_obs
-                    episode_score = get_current_score(env, obs_text, saved_score, saved_score)
-                    restored_from_snapshot = True
-                except Exception:
-                    pass
+            if state_checkpoint_buffer and random.random() < 0.45:
+                chosen = select_frontier_checkpoint()
+                if chosen is not None:
+                    saved_state, saved_obs, saved_score = chosen[0], chosen[1], chosen[2]
+                    try:
+                        env.set_state(saved_state)
+                        obs_text = saved_obs
+                        episode_score = get_current_score(env, obs_text, saved_score, saved_score)
+                        restored_from_snapshot = True
+                    except Exception:
+                        pass
 
             epsilon = get_epsilon(episode - start_episode)
             recent_actions = deque(maxlen=4)
-            episode_rooms = set()
             step = 0
 
             for step in range(current_max_steps):
@@ -269,22 +319,27 @@ def train_agent():
                 next_obs_text = extract_obs_text(next_obs)
                 new_score = get_current_score(env, next_obs_text, step_score, episode_score)
 
+                next_state_key = get_state_key(env, next_obs_text)
                 room_key = get_room_key(next_obs_text)
+
                 intrinsic_reward = 0.0
                 is_new_room = room_key not in visited_rooms
+                is_new_state = next_state_key not in visited_state_keys
                 if is_new_room:
                     visited_rooms.add(room_key)
-                    episode_rooms.add(room_key)
-                    intrinsic_reward = 0.1
+                    intrinsic_reward = 0.25
+                elif is_new_state:
+                    visited_state_keys.add(next_state_key)
+                    intrinsic_reward = 0.05
 
                 score_delta = new_score - episode_score
-                reward = (score_delta * 10.0) + intrinsic_reward
+                death_penalty = -25.0 if (done and step < current_max_steps - 1 and new_score < 350) else 0.0
+                reward = (score_delta * 10.0) + intrinsic_reward + death_penalty
 
-                next_state_key = get_state_key(env, next_obs_text)
                 next_legal = get_actions_for_state(env, next_state_key)
                 max_next_q = (
                     max([q_table[(next_state_key, a)] for a in next_legal])
-                    if next_legal
+                    if (next_legal and not done)
                     else 0.0
                 )
 
@@ -295,7 +350,7 @@ def train_agent():
 
                 if new_score > global_best_score:
                     global_best_score = new_score
-                    record_checkpoint(env, next_obs_text, new_score, force=True)
+                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
                     save_training_state(
                         CHECKPOINT_FILE, episode, visited_rooms, global_best_score
                     )
@@ -306,8 +361,8 @@ def train_agent():
                         f"(Checkpoint saved) ***",
                         flush=True,
                     )
-                elif is_new_room and len(episode_rooms) > 4:
-                    record_checkpoint(env, next_obs_text, new_score, force=False)
+                elif (is_new_room or is_new_state) and new_score >= 60:
+                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=False)
 
                 episode_score = new_score
                 obs_text = next_obs_text
