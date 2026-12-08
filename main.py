@@ -24,6 +24,9 @@ EPS_DECAY_EPISODES = 250_000
 
 MAX_FRONTIER_CHECKPOINTS = 150
 
+MAX_STEPS = 5000
+MIN_STEPS = 350
+
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",
     "ne", "nw", "se", "sw",
@@ -270,7 +273,7 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            current_max_steps = min(1000, 350 + max(0, global_best_score) * 10)
+            current_max_steps = min(MAX_STEPS, MIN_STEPS + max(0, global_best_score) * 10)
 
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
