@@ -273,7 +273,8 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            current_max_steps = min(MAX_STEPS, MIN_STEPS + max(0, global_best_score) * 10)
+            # current_max_steps = min(MAX_STEPS, MIN_STEPS + max(0, global_best_score) * 10)
+            current_max_steps = MAX_STEPS
 
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
