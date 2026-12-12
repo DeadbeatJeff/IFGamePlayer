@@ -18,14 +18,13 @@ SAVE_EVERY_EPISODES = 2500
 GAMMA = 0.99
 LEARNING_RATE = 0.15
 
-EPS_START = 0.25
+EPS_START = 0.20
 EPS_END = 0.05
-EPS_DECAY_EPISODES = 250_000
+EPS_DECAY_EPISODES = 150_000
 
-MAX_FRONTIER_CHECKPOINTS = 150
-
-MAX_STEPS = 5000
-MIN_STEPS = 350
+ELITE_CHECKPOINTS = 50
+FRONTIER_CHECKPOINTS = 100
+MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
 
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",
@@ -38,15 +37,16 @@ FALLBACK_ACTIONS = [
     "get chain", "get chest", "get pearl", "get magazine", "get batteries",
     "on", "off", "light lamp", "extinguish lamp",
     "unlock grate", "open grate", "catch bird", "free bird",
-    "throw axe", "attack dwarf", "kill dwarf",
+    "throw axe", "attack dwarf", "kill dwarf", "attack troll", "attack dragon",
     "open clam", "open oyster", "feed bear", "unlock chain", "get bear",
+    "pour water", "pour oil", "fill bottle", "drink water", "read magazine",
+    "wave rod", "rub lamp", "break mirror",
     "xyzzy", "plugh", "plover", "fee", "fie", "foe", "foo",
-    "wave rod", "pour water", "pour oil", "fill bottle",
     "drop keys", "drop lamp", "drop food", "drop bottle", "drop cage", "drop rod",
     "drop bird", "drop gold", "drop diamonds", "drop silver", "drop jewelry", "drop coins",
     "drop axe", "drop trident", "drop eggs", "drop emerald", "drop pyramid",
     "drop platinum", "drop vase", "drop pillow", "drop rug", "drop spices",
-    "drop chain", "drop chest", "drop pearl", "drop magazine"
+    "drop chain", "drop chest", "drop pearl", "drop magazine", "drop bear"
 ]
 
 q_table = defaultdict(float)
@@ -92,7 +92,7 @@ def get_current_score(env, obs_text, step_score, fallback_score):
 
 
 def get_inventory_signature(env):
-    """Preserves exact state_key compatibility with existing Q-table."""
+    """Preserves exact state_key compatibility with existing 15.85M Q-table."""
     if not hasattr(env, "get_inventory"):
         return ""
     try:
@@ -153,18 +153,17 @@ def _state_to_bytes_key(state_obj):
 
 
 def select_frontier_checkpoint():
-    """Prefers high-score, under-explored Go-Explore snapshots over stale early ones."""
+    """Weights high-score AND least-visited frontier snapshots so new 72+ states get explored."""
     if not state_checkpoint_buffer:
         return None
 
     weights = []
     for entry in state_checkpoint_buffer:
-        # Handle both legacy 3-tuples and new 4-tuples seamlessly
         score = entry[2] if len(entry) >= 3 else 0
         s_key = entry[3] if len(entry) >= 4 else get_room_key(entry[1])
         visits = checkpoint_visit_counts[s_key]
         score_weight = max(1.0, (score / 25.0) ** 2)
-        novelty_weight = 1.0 / math.sqrt(1.0 + visits)
+        novelty_weight = 1.0 / (1.0 + visits)
         weights.append(score_weight * novelty_weight)
 
     chosen = random.choices(state_checkpoint_buffer, weights=weights, k=1)[0]
@@ -174,6 +173,7 @@ def select_frontier_checkpoint():
 
 
 def record_checkpoint(env, obs_text, score, state_key, force=False):
+    """Maintains 50 elite high-score states + 100 rolling novel frontier states."""
     if not hasattr(env, "get_state"):
         return
     try:
@@ -182,30 +182,32 @@ def record_checkpoint(env, obs_text, score, state_key, force=False):
         return
 
     state_bytes_key = _state_to_bytes_key(current_state)
+    if state_bytes_key in state_checkpoint_keys:
+        return
 
-    if state_bytes_key not in state_checkpoint_keys:
-        if len(state_checkpoint_buffer) >= MAX_FRONTIER_CHECKPOINTS and not force:
-            # Evict the lowest-scoring snapshot if the new one has a strictly higher score
-            min_idx = min(
-                range(len(state_checkpoint_buffer)),
-                key=lambda i: state_checkpoint_buffer[i][2],
-            )
-            if score > state_checkpoint_buffer[min_idx][2]:
-                evicted = state_checkpoint_buffer.pop(min_idx)
-                state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
-            else:
-                return
+    # Also avoid duplicating identical (room, inventory) snapshots in the frontier pool
+    existing_state_keys = {
+        (e[3] if len(e) >= 4 else get_room_key(e[1])) for e in state_checkpoint_buffer
+    }
+    if not force and state_key in existing_state_keys:
+        return
 
-        state_checkpoint_buffer.append((current_state, obs_text, score, state_key))
-        state_checkpoint_keys.add(state_bytes_key)
+    state_checkpoint_buffer.append((current_state, obs_text, score, state_key))
+    state_checkpoint_keys.add(state_bytes_key)
 
-        if len(state_checkpoint_buffer) > MAX_FRONTIER_CHECKPOINTS:
-            min_idx = min(
-                range(len(state_checkpoint_buffer)),
-                key=lambda i: state_checkpoint_buffer[i][2],
-            )
-            old_entry = state_checkpoint_buffer.pop(min_idx)
-            state_checkpoint_keys.discard(_state_to_bytes_key(old_entry[0]))
+    if len(state_checkpoint_buffer) > MAX_FRONTIER_CHECKPOINTS:
+        # Sort descending by score; keep top ELITE_CHECKPOINTS intact,
+        # and evict the most-visited snapshot from the frontier tail
+        state_checkpoint_buffer.sort(key=lambda e: e[2], reverse=True)
+        tail = state_checkpoint_buffer[ELITE_CHECKPOINTS:]
+        evict_offset = max(
+            range(len(tail)),
+            key=lambda i: checkpoint_visit_counts[
+                tail[i][3] if len(tail[i]) >= 4 else get_room_key(tail[i][1])
+            ],
+        )
+        evicted = state_checkpoint_buffer.pop(ELITE_CHECKPOINTS + evict_offset)
+        state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
 
 
 def save_training_state(filepath, episode, visited_rooms, global_best_score):
@@ -273,8 +275,7 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            # current_max_steps = min(MAX_STEPS, MIN_STEPS + max(0, global_best_score) * 10)
-            current_max_steps = MAX_STEPS
+            current_max_steps = min(1000, 350 + max(0, global_best_score) * 10)
 
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
@@ -284,7 +285,7 @@ def train_agent():
             action_history = []
             restored_from_snapshot = False
 
-            if state_checkpoint_buffer and random.random() < 0.45:
+            if state_checkpoint_buffer and random.random() < 0.55:
                 chosen = select_frontier_checkpoint()
                 if chosen is not None:
                     saved_state, saved_obs, saved_score = chosen[0], chosen[1], chosen[2]
@@ -298,6 +299,8 @@ def train_agent():
 
             epsilon = get_epsilon(episode - start_episode)
             recent_actions = deque(maxlen=4)
+            episode_seen_states = set()
+            steps_without_novelty = 0
             step = 0
 
             for step in range(current_max_steps):
@@ -329,16 +332,31 @@ def train_agent():
                 intrinsic_reward = 0.0
                 is_new_room = room_key not in visited_rooms
                 is_new_state = next_state_key not in visited_state_keys
+
                 if is_new_room:
                     visited_rooms.add(room_key)
-                    intrinsic_reward = 0.25
+                    intrinsic_reward = 0.5
+                    steps_without_novelty = 0
                 elif is_new_state:
                     visited_state_keys.add(next_state_key)
-                    intrinsic_reward = 0.05
+                    intrinsic_reward = 0.2
+                    steps_without_novelty = 0
+                elif next_state_key not in episode_seen_states:
+                    episode_seen_states.add(next_state_key)
+                    steps_without_novelty = 0
+                else:
+                    steps_without_novelty += 1
 
                 score_delta = new_score - episode_score
+                if score_delta != 0:
+                    steps_without_novelty = 0
+
+                # Reward inventory changes at high-score frontiers to bridge pick-up -> drop-in-building
+                inv_changed = state_key.split("|", 1)[-1] != next_state_key.split("|", 1)[-1]
+                inv_shaping = 0.5 if (inv_changed and new_score >= 60 and is_new_state) else 0.0
+
                 death_penalty = -25.0 if (done and step < current_max_steps - 1 and new_score < 350) else 0.0
-                reward = (score_delta * 10.0) + intrinsic_reward + death_penalty
+                reward = (score_delta * 10.0) + intrinsic_reward + inv_shaping + death_penalty
 
                 next_legal = get_actions_for_state(env, next_state_key)
                 max_next_q = (
@@ -371,7 +389,7 @@ def train_agent():
                 episode_score = new_score
                 obs_text = next_obs_text
 
-                if done:
+                if done or steps_without_novelty >= 250:
                     break
 
             if episode % 50 == 0:
