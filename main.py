@@ -22,6 +22,10 @@ EPS_START = 0.20
 EPS_END = 0.05
 EPS_DECAY_EPISODES = 150_000
 
+MAX_STEPS = 10000
+MIN_STEPS = 350
+STEP_MULTIPLIER = 10
+
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
@@ -275,7 +279,8 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            current_max_steps = min(1000, 350 + max(0, global_best_score) * 10)
+            # current_max_steps = min(MAX_STEPS, 350 + MIN_STEPS(0, global_best_score) * STEP_MULTIPLIER)
+            current_max_steps = MAX_STEPS
 
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
