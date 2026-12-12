@@ -41,6 +41,7 @@ Thumbs.db
 
 # GZip Files
 *.gz
+*.gz.tmp
 
 # Log files
 *.log
