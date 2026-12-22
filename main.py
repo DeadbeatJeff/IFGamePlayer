@@ -25,7 +25,7 @@ EPS_START = 0.05
 EPS_END = 0.01
 EPS_DECAY_EPISODES = 150_000
 
-MAX_STEPS = 1000            # Kept fast instead of 10000 to avoid post-lamp-death spin loops
+MAX_STEPS = 5000            # Kept fast instead of 10000 to avoid post-lamp-death spin loops
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
