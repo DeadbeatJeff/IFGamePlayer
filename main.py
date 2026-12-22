@@ -17,15 +17,15 @@ SAVE_EVERY_EPISODES = 2500
 
 GAMMA = 0.99
 LEARNING_RATE = 0.15
+BACKWARD_LR = 0.10          # lc0-style end-of-episode value backup rate
+C_PUCT = 2.5                # lc0-style exploration constant (higher = tries untried actions sooner)
 
-EPS_START = 0.20
-EPS_END = 0.05
+# Kept low since PUCT now handles structured exploration
+EPS_START = 0.05
+EPS_END = 0.01
 EPS_DECAY_EPISODES = 150_000
 
-MAX_STEPS = 10000
-MIN_STEPS = 350
-STEP_MULTIPLIER = 10
-
+MAX_STEPS = 1000            # Kept fast instead of 10000 to avoid post-lamp-death spin loops
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
@@ -53,7 +53,14 @@ FALLBACK_ACTIONS = [
     "drop chain", "drop chest", "drop pearl", "drop magazine", "drop bear"
 ]
 
+# Simple policy priors P(a|s) mimicking lc0's policy head weighting
+LOW_PRIORITY_ACTIONS = {"look", "inventory", "score", "drop lamp", "off", "extinguish lamp"}
+HIGH_PRIORITY_VERBS = ("get ", "open ", "unlock ", "attack ", "throw ", "feed ", "wave ", "pour ", "fill ", "free ", "catch ", "drop ")
+
 q_table = defaultdict(float)
+visit_counts = defaultdict(int)       # N(s, a) for PUCT
+state_visit_counts = defaultdict(int) # N(s) for PUCT
+
 # Each entry: (z_machine_state, obs_text, score, state_key)
 state_checkpoint_buffer = []
 state_checkpoint_keys = set()
@@ -96,7 +103,7 @@ def get_current_score(env, obs_text, step_score, fallback_score):
 
 
 def get_inventory_signature(env):
-    """Preserves exact state_key compatibility with existing 15.85M Q-table."""
+    """Preserves exact state_key compatibility with existing Q-table."""
     if not hasattr(env, "get_inventory"):
         return ""
     try:
@@ -137,14 +144,35 @@ def get_actions_for_state(env, state_key):
     return actions
 
 
-def select_greedy_action(state_key, legal_actions):
+def action_prior(action, is_valid_jericho=False):
+    """Lightweight policy prior P(a|s) analogous to lc0's policy network output."""
+    if action in LOW_PRIORITY_ACTIONS:
+        return 0.25
+    if is_valid_jericho:
+        return 1.5
+    if action.startswith(HIGH_PRIORITY_VERBS):
+        return 1.2
+    return 1.0
+
+
+def select_puct_action(state_key, legal_actions):
+    """lc0-inspired PUCT selection: balances Q-value with visit-decayed exploration."""
+    n_s = state_visit_counts[state_key] + 1
+    sqrt_n_s = math.sqrt(n_s)
+
     best_action = legal_actions[0]
-    max_q = float("-inf")
+    best_score = float("-inf")
+
     for action in legal_actions:
         q_val = q_table[(state_key, action)]
-        if q_val > max_q:
-            max_q = q_val
+        n_sa = visit_counts[(state_key, action)]
+        prior = action_prior(action)
+        u_val = C_PUCT * prior * (sqrt_n_s / (1.0 + n_sa))
+        puct_score = q_val + u_val
+        if puct_score > best_score:
+            best_score = puct_score
             best_action = action
+
     return best_action
 
 
@@ -157,7 +185,7 @@ def _state_to_bytes_key(state_obj):
 
 
 def select_frontier_checkpoint():
-    """Weights high-score AND least-visited frontier snapshots so new 72+ states get explored."""
+    """Weights high-score AND least-visited frontier snapshots."""
     if not state_checkpoint_buffer:
         return None
 
@@ -177,7 +205,6 @@ def select_frontier_checkpoint():
 
 
 def record_checkpoint(env, obs_text, score, state_key, force=False):
-    """Maintains 50 elite high-score states + 100 rolling novel frontier states."""
     if not hasattr(env, "get_state"):
         return
     try:
@@ -189,7 +216,6 @@ def record_checkpoint(env, obs_text, score, state_key, force=False):
     if state_bytes_key in state_checkpoint_keys:
         return
 
-    # Also avoid duplicating identical (room, inventory) snapshots in the frontier pool
     existing_state_keys = {
         (e[3] if len(e) >= 4 else get_room_key(e[1])) for e in state_checkpoint_buffer
     }
@@ -200,8 +226,6 @@ def record_checkpoint(env, obs_text, score, state_key, force=False):
     state_checkpoint_keys.add(state_bytes_key)
 
     if len(state_checkpoint_buffer) > MAX_FRONTIER_CHECKPOINTS:
-        # Sort descending by score; keep top ELITE_CHECKPOINTS intact,
-        # and evict the most-visited snapshot from the frontier tail
         state_checkpoint_buffer.sort(key=lambda e: e[2], reverse=True)
         tail = state_checkpoint_buffer[ELITE_CHECKPOINTS:]
         evict_offset = max(
@@ -218,6 +242,8 @@ def save_training_state(filepath, episode, visited_rooms, global_best_score):
     payload = {
         "episode": episode,
         "q_table": dict(q_table),
+        "visit_counts": dict(visit_counts),
+        "state_visit_counts": dict(state_visit_counts),
         "state_checkpoint_buffer": state_checkpoint_buffer,
         "visited_rooms": visited_rooms,
         "global_best_score": global_best_score,
@@ -229,7 +255,8 @@ def save_training_state(filepath, episode, visited_rooms, global_best_score):
 
 
 def load_training_state(filepath):
-    global q_table, state_checkpoint_buffer, state_checkpoint_keys, visited_state_keys
+    global q_table, visit_counts, state_visit_counts
+    global state_checkpoint_buffer, state_checkpoint_keys, visited_state_keys
 
     if not os.path.exists(filepath):
         return 0, set(), 0
@@ -238,6 +265,8 @@ def load_training_state(filepath):
         payload = pickle.load(f)
 
     q_table = defaultdict(float, payload.get("q_table", {}))
+    visit_counts = defaultdict(int, payload.get("visit_counts", {}))
+    state_visit_counts = defaultdict(int, payload.get("state_visit_counts", {}))
     visited_state_keys = {k[0] for k in q_table.keys()}
     state_checkpoint_buffer = payload.get("state_checkpoint_buffer", [])
     state_checkpoint_keys = {
@@ -279,15 +308,13 @@ def train_agent():
 
     try:
         for episode in range(start_episode, end_episode + 1):
-            # current_max_steps = min(MAX_STEPS, 350 + MIN_STEPS(0, global_best_score) * STEP_MULTIPLIER)
-            current_max_steps = MAX_STEPS
-
             obs_text = extract_obs_text(env.reset())
             episode_score = get_current_score(env, obs_text, 0, 0)
             if episode_score > global_best_score:
                 global_best_score = episode_score
 
             action_history = []
+            episode_trajectory = []  # Stores (state_key, action, reward) for lc0-style backup
             restored_from_snapshot = False
 
             if state_checkpoint_buffer and random.random() < 0.55:
@@ -308,14 +335,14 @@ def train_agent():
             steps_without_novelty = 0
             step = 0
 
-            for step in range(current_max_steps):
+            for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
                 legal_actions = get_actions_for_state(env, state_key)
 
                 if random.random() < epsilon:
                     action = random.choice(legal_actions)
                 else:
-                    action = select_greedy_action(state_key, legal_actions)
+                    action = select_puct_action(state_key, legal_actions)
 
                 recent_actions.append(action)
                 is_looping = (
@@ -325,6 +352,10 @@ def train_agent():
                 )
                 if is_looping:
                     action = random.choice(legal_actions)
+
+                # Update lc0-style visit counts
+                state_visit_counts[state_key] += 1
+                visit_counts[(state_key, action)] += 1
 
                 action_history.append(action)
                 next_obs, step_score, done, _ = env.step(action)
@@ -356,24 +387,25 @@ def train_agent():
                 if score_delta != 0:
                     steps_without_novelty = 0
 
-                # Reward inventory changes at high-score frontiers to bridge pick-up -> drop-in-building
                 inv_changed = state_key.split("|", 1)[-1] != next_state_key.split("|", 1)[-1]
                 inv_shaping = 0.5 if (inv_changed and new_score >= 60 and is_new_state) else 0.0
 
-                death_penalty = -25.0 if (done and step < current_max_steps - 1 and new_score < 350) else 0.0
+                death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < 350) else 0.0
                 reward = (score_delta * 10.0) + intrinsic_reward + inv_shaping + death_penalty
 
+                # Immediate 1-step TD update
                 next_legal = get_actions_for_state(env, next_state_key)
                 max_next_q = (
                     max([q_table[(next_state_key, a)] for a in next_legal])
                     if (next_legal and not done)
                     else 0.0
                 )
-
                 current_q = q_table[(state_key, action)]
                 q_table[(state_key, action)] = current_q + LEARNING_RATE * (
                     reward + GAMMA * max_next_q - current_q
                 )
+
+                episode_trajectory.append((state_key, action, reward))
 
                 if new_score > global_best_score:
                     global_best_score = new_score
@@ -396,6 +428,12 @@ def train_agent():
 
                 if done or steps_without_novelty >= 250:
                     break
+
+            # --- lc0-style Backward Return Backup across the whole episode ---
+            G = 0.0
+            for s_k, a_k, r_k in reversed(episode_trajectory):
+                G = r_k + GAMMA * G
+                q_table[(s_k, a_k)] += BACKWARD_LR * (G - q_table[(s_k, a_k)])
 
             if episode % 50 == 0:
                 print(
