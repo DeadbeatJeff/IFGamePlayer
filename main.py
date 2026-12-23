@@ -24,7 +24,7 @@ EPS_START = 0.15            # Small boost to break out of the 36-point local opt
 EPS_END = 0.05
 EPS_DECAY_EPISODES = 100_000
 
-MAX_STEPS = 1000            # Eliminates 3000-5000 step spin loops
+MAX_STEPS = 5000            # Eliminates 3000-5000 step spin loops
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
