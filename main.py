@@ -64,6 +64,7 @@ state_checkpoint_keys = set()
 checkpoint_visit_counts = defaultdict(int)
 visited_state_keys = set()
 action_cache = {}
+valid_actions_cache = {}
 
 
 def get_epsilon(session_episode):
@@ -126,7 +127,7 @@ def get_room_key(obs_text):
 
 def get_actions_for_state(env, state_key):
     if state_key in action_cache:
-        return action_cache[state_key]
+        return action_cache[state_key], valid_actions_cache[state_key]
 
     valid = []
     if hasattr(env, "get_valid_actions"):
@@ -135,9 +136,11 @@ def get_actions_for_state(env, state_key):
         except Exception:
             valid = []
 
+    valid_set = set(valid)
     actions = list(dict.fromkeys(list(valid) + FALLBACK_ACTIONS))
     action_cache[state_key] = actions
-    return actions
+    valid_actions_cache[state_key] = valid_set
+    return actions, valid_set
 
 
 def action_prior(action, is_valid_jericho=False):
@@ -150,7 +153,7 @@ def action_prior(action, is_valid_jericho=False):
     return 1.0
 
 
-def select_puct_action(state_key, legal_actions):
+def select_puct_action(state_key, legal_actions, valid_set):
     n_s = state_visit_counts[state_key] + 1
     sqrt_n_s = math.sqrt(n_s)
 
@@ -160,7 +163,7 @@ def select_puct_action(state_key, legal_actions):
     for action in legal_actions:
         q_val = q_table[(state_key, action)]
         n_sa = visit_counts[(state_key, action)]
-        prior = action_prior(action)
+        prior = action_prior(action, is_valid_jericho=(action in valid_set))
         u_val = C_PUCT * prior * (sqrt_n_s / (1.0 + n_sa))
         puct_score = q_val + u_val
         if puct_score > best_score:
@@ -330,12 +333,12 @@ def train_agent():
 
             for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
-                legal_actions = get_actions_for_state(env, state_key)
+                legal_actions, valid_set = get_actions_for_state(env, state_key)
 
                 if random.random() < epsilon:
                     action = random.choice(legal_actions)
                 else:
-                    action = select_puct_action(state_key, legal_actions)
+                    action = select_puct_action(state_key, legal_actions, valid_set)
 
                 recent_actions.append(action)
                 is_looping = (
@@ -379,13 +382,10 @@ def train_agent():
                 if score_delta != 0:
                     steps_without_novelty = 0
 
-                inv_changed = state_key.split("|", 1)[-1] != next_state_key.split("|", 1)[-1]
-                inv_shaping = 0.5 if (inv_changed and new_score >= 36 and is_new_state) else 0.0
-
                 death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < 350) else 0.0
-                reward = (score_delta * 10.0) + intrinsic_reward + inv_shaping + death_penalty
+                reward = (score_delta * 25.0) + intrinsic_reward + death_penalty
 
-                next_legal = get_actions_for_state(env, next_state_key)
+                next_legal, _ = get_actions_for_state(env, next_state_key)
                 max_next_q = (
                     max([q_table[(next_state_key, a)] for a in next_legal])
                     if (next_legal and not done)
@@ -398,7 +398,6 @@ def train_agent():
 
                 episode_trajectory.append((state_key, action, reward))
 
-                # Lowered checkpoint threshold from 60 -> 36 so Go-Explore kicks in immediately
                 checkpoint_threshold = max(36, global_best_score - 15)
                 if new_score > global_best_score:
                     global_best_score = new_score
@@ -413,7 +412,7 @@ def train_agent():
                         f"(Checkpoint saved) ***",
                         flush=True,
                     )
-                elif (is_new_room or is_new_state) and new_score >= checkpoint_threshold:
+                elif is_new_room and new_score >= checkpoint_threshold:
                     record_checkpoint(env, next_obs_text, new_score, next_state_key, force=False)
 
                 episode_score = new_score
