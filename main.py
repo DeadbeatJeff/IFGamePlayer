@@ -3,7 +3,6 @@ import math
 import os
 import pickle
 import random
-import re
 from collections import deque, defaultdict
 from jericho import FrotzEnv
 
@@ -17,17 +16,18 @@ SAVE_EVERY_EPISODES = 2500
 
 GAMMA = 0.99
 LEARNING_RATE = 0.15
-BACKWARD_LR = 0.20          # Faster lc0-style end-of-episode value backup
-C_PUCT = 1.0                # Balanced so it exploits 36+ paths instead of testing 100 filler verbs
+BACKWARD_LR = 0.20          # End-of-episode value backup rate
+C_PUCT = 1.0                # Balanced exploration constant
 
-EPS_START = 0.15            # Small boost to break out of the 36-point local optimum
+EPS_START = 0.15
 EPS_END = 0.05
 EPS_DECAY_EPISODES = 100_000
 
-MAX_STEPS = 5000            # Eliminates 3000-5000 step spin loops
+MAX_STEPS = 1000
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
+MAX_POSSIBLE_SCORE = 350
 
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",
@@ -53,7 +53,10 @@ FALLBACK_ACTIONS = [
 ]
 
 LOW_PRIORITY_ACTIONS = {"look", "inventory", "score", "drop lamp", "off", "extinguish lamp"}
-HIGH_PRIORITY_VERBS = ("get ", "open ", "unlock ", "attack ", "throw ", "feed ", "wave ", "pour ", "fill ", "free ", "catch ", "drop ")
+HIGH_PRIORITY_VERBS = (
+    "get ", "open ", "unlock ", "attack ", "throw ", "feed ",
+    "wave ", "pour ", "fill ", "free ", "catch ", "drop "
+)
 
 q_table = defaultdict(float)
 visit_counts = defaultdict(int)
@@ -81,21 +84,18 @@ def extract_obs_text(obs):
     return obs
 
 
-def get_current_score(env, obs_text, step_score, fallback_score):
+def get_current_score(env, step_score, fallback_score):
+    """Reads score strictly within Colossal Cave's real [0, 350] range."""
     if hasattr(env, "get_score"):
         try:
             ram_score = env.get_score()
-            if isinstance(ram_score, (int, float)):
+            if isinstance(ram_score, (int, float)) and 0 <= ram_score <= MAX_POSSIBLE_SCORE:
                 return int(ram_score)
         except Exception:
             pass
 
-    if isinstance(step_score, (int, float)):
+    if isinstance(step_score, (int, float)) and 0 <= step_score <= MAX_POSSIBLE_SCORE:
         return int(step_score)
-
-    match = re.search(r"score[:\s]+(-?\d+)", obs_text, re.IGNORECASE)
-    if match:
-        return int(match.group(1))
 
     return fallback_score
 
@@ -270,14 +270,15 @@ def load_training_state(filepath):
     }
     last_episode = payload.get("episode", 0)
     visited_rooms = payload.get("visited_rooms", set())
-    global_best_score = payload.get("global_best_score", 0)
+    global_best_score = min(MAX_POSSIBLE_SCORE, payload.get("global_best_score", 0))
 
     return last_episode, visited_rooms, global_best_score
 
 
-def save_walkthrough(score, episode, action_history):
+def save_walkthrough(score, episode, action_history, restored_from_snapshot=False):
+    tag = " (from snapshot)" if restored_from_snapshot else ""
     with open(WALKTHROUGH_FILE, "w", encoding="utf-8") as f:
-        f.write(f"# Best Score: {score} (Episode {episode})\n")
+        f.write(f"# Best Score: {score} (Episode {episode}){tag}\n")
         for act in action_history:
             f.write(f"{act}\n")
 
@@ -302,10 +303,11 @@ def train_agent():
             flush=True,
         )
 
+    episode = start_episode
     try:
         for episode in range(start_episode, end_episode + 1):
             obs_text = extract_obs_text(env.reset())
-            episode_score = get_current_score(env, obs_text, 0, 0)
+            episode_score = get_current_score(env, 0, 0)
             if episode_score > global_best_score:
                 global_best_score = episode_score
 
@@ -317,13 +319,14 @@ def train_agent():
                 chosen = select_frontier_checkpoint()
                 if chosen is not None:
                     saved_state, saved_obs, saved_score = chosen[0], chosen[1], chosen[2]
-                    try:
-                        env.set_state(saved_state)
-                        obs_text = saved_obs
-                        episode_score = get_current_score(env, obs_text, saved_score, saved_score)
-                        restored_from_snapshot = True
-                    except Exception:
-                        pass
+                    if 0 <= saved_score <= MAX_POSSIBLE_SCORE:
+                        try:
+                            env.set_state(saved_state)
+                            obs_text = saved_obs
+                            episode_score = get_current_score(env, saved_score, saved_score)
+                            restored_from_snapshot = True
+                        except Exception:
+                            pass
 
             epsilon = get_epsilon(episode - start_episode)
             recent_actions = deque(maxlen=4)
@@ -355,7 +358,7 @@ def train_agent():
                 action_history.append(action)
                 next_obs, step_score, done, _ = env.step(action)
                 next_obs_text = extract_obs_text(next_obs)
-                new_score = get_current_score(env, next_obs_text, step_score, episode_score)
+                new_score = get_current_score(env, step_score, episode_score)
 
                 next_state_key = get_state_key(env, next_obs_text)
                 room_key = get_room_key(next_obs_text)
@@ -382,7 +385,7 @@ def train_agent():
                 if score_delta != 0:
                     steps_without_novelty = 0
 
-                death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < 350) else 0.0
+                death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE) else 0.0
                 reward = (score_delta * 25.0) + intrinsic_reward + death_penalty
 
                 next_legal, _ = get_actions_for_state(env, next_state_key)
@@ -405,8 +408,9 @@ def train_agent():
                     save_training_state(
                         CHECKPOINT_FILE, episode, visited_rooms, global_best_score
                     )
-                    if not restored_from_snapshot:
-                        save_walkthrough(global_best_score, episode, action_history)
+                    save_walkthrough(
+                        global_best_score, episode, action_history, restored_from_snapshot
+                    )
                     print(
                         f"*** NEW BEST SCORE: {global_best_score} at Episode {episode} "
                         f"(Checkpoint saved) ***",
