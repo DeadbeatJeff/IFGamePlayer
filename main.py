@@ -136,6 +136,8 @@ def get_actions_for_state(env, state_key):
         except Exception:
             valid = []
 
+    valid = [a for a in valid if a not in {"script", "transcript", "unscript"}]
+
     valid_set = set(valid)
     actions = list(dict.fromkeys(list(valid) + FALLBACK_ACTIONS))
     action_cache[state_key] = actions
