@@ -50,5 +50,9 @@ Thumbs.db
 # Text files
 *.txt
 
+# PyTorch files
+*.pt
+*.pth
+
 # Weird file
 ask all to script

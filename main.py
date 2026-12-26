@@ -1,27 +1,37 @@
-import gzip
+import hashlib
 import math
 import os
-import pickle
 import random
 from collections import deque, defaultdict
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
 from jericho import FrotzEnv
 
 # --- 1. CONFIGURATION ---
 ROM_PATH = "advent.z5"
-CHECKPOINT_FILE = "advent_q_checkpoint.pkl.gz"
+CHECKPOINT_FILE = "advent_dqn_checkpoint.pt"
 WALKTHROUGH_FILE = "best_walkthrough.txt"
 
-ADDITIONAL_EPISODES = 1_000_000
-SAVE_EVERY_EPISODES = 2500
+ADDITIONAL_EPISODES = 100_000
+SAVE_EVERY_EPISODES = 500
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+STATE_DIM = 512
+ACTION_DIM = 128
 
 GAMMA = 0.99
-LEARNING_RATE = 0.15
-BACKWARD_LR = 0.20          # End-of-episode value backup rate
-C_PUCT = 1.0                # Balanced exploration constant
+LEARNING_RATE = 1e-3
+BATCH_SIZE = 64
+REPLAY_CAPACITY = 50_000
+TRAIN_EVERY_STEPS = 4
+TARGET_SYNC_STEPS = 1000
+C_PUCT = 1.0
 
-EPS_START = 0.15
+EPS_START = 0.25
 EPS_END = 0.05
-EPS_DECAY_EPISODES = 100_000
+EPS_DECAY_EPISODES = 25_000
 
 MAX_STEPS = 5000
 ELITE_CHECKPOINTS = 50
@@ -60,10 +70,59 @@ HIGH_PRIORITY_VERBS = (
     "wave ", "pour ", "fill ", "free ", "catch ", "drop "
 )
 
-q_table = defaultdict(float)
+
+# --- 2. NEURAL NETWORK (DQN) ---
+class QNetwork(nn.Module):
+    def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_dim + action_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+        )
+
+    def forward(self, state_vec, action_vec):
+        x = torch.cat([state_vec, action_vec], dim=-1)
+        return self.net(x).squeeze(-1)
+
+
+text_vec_cache = {}
+
+
+def hash_text(text: str, dim: int) -> torch.Tensor:
+    """Fast bag-of-words feature hashing into a fixed-size normalized vector."""
+    key = (text, dim)
+    if key in text_vec_cache:
+        return text_vec_cache[key]
+
+    vec = torch.zeros(dim, dtype=torch.float32)
+    for token in text.lower().split():
+        idx = int(hashlib.md5(token.encode("utf-8")).hexdigest(), 16) % dim
+        vec[idx] += 1.0
+    norm = vec.norm()
+    if norm > 0:
+        vec /= norm
+
+    if len(text_vec_cache) < 50_000:
+        text_vec_cache[key] = vec
+    return vec
+
+
+q_net = QNetwork().to(DEVICE)
+target_net = QNetwork().to(DEVICE)
+target_net.load_state_dict(q_net.state_dict())
+target_net.eval()
+
+optimizer = optim.Adam(q_net.parameters(), lr=LEARNING_RATE)
+loss_fn = nn.SmoothL1Loss()
+
+# Replay buffer stores: (s_vec, a_vec, reward, next_s_vec, next_a_vecs, done)
+replay_buffer = deque(maxlen=REPLAY_CAPACITY)
+
 visit_counts = defaultdict(int)
 state_visit_counts = defaultdict(int)
-
 state_checkpoint_buffer = []
 state_checkpoint_keys = set()
 checkpoint_visit_counts = defaultdict(int)
@@ -163,15 +222,20 @@ def action_prior(action, is_valid_jericho=False):
     return 1.0
 
 
-def select_puct_action(state_key, legal_actions, valid_set):
+def select_puct_action(state_key, s_vec, legal_actions, valid_set):
     n_s = state_visit_counts[state_key] + 1
     sqrt_n_s = math.sqrt(n_s)
+
+    a_vecs = torch.stack([hash_text(a, ACTION_DIM) for a in legal_actions]).to(DEVICE)
+    s_batch = s_vec.to(DEVICE).unsqueeze(0).expand(len(legal_actions), -1)
+
+    with torch.no_grad():
+        q_vals = q_net(s_batch, a_vecs).cpu().tolist()
 
     best_action = legal_actions[0]
     best_score = float("-inf")
 
-    for action in legal_actions:
-        q_val = q_table[(state_key, action)]
+    for action, q_val in zip(legal_actions, q_vals):
         n_sa = visit_counts[(state_key, action)]
         prior = action_prior(action, is_valid_jericho=(action in valid_set))
         u_val = C_PUCT * prior * (sqrt_n_s / (1.0 + n_sa))
@@ -181,6 +245,36 @@ def select_puct_action(state_key, legal_actions, valid_set):
             best_action = action
 
     return best_action
+
+
+def train_dqn_step():
+    if len(replay_buffer) < BATCH_SIZE:
+        return
+
+    batch = random.sample(replay_buffer, BATCH_SIZE)
+    s_vecs, a_vecs, rewards, next_s_vecs, next_a_vecs_list, dones = zip(*batch)
+
+    s_batch = torch.stack(s_vecs).to(DEVICE)
+    a_batch = torch.stack(a_vecs).to(DEVICE)
+    r_batch = torch.tensor(rewards, dtype=torch.float32, device=DEVICE)
+    d_batch = torch.tensor(dones, dtype=torch.float32, device=DEVICE)
+
+    q_preds = q_net(s_batch, a_batch)
+
+    with torch.no_grad():
+        max_next_qs = torch.zeros(BATCH_SIZE, dtype=torch.float32, device=DEVICE)
+        for i in range(BATCH_SIZE):
+            if not dones[i] and next_a_vecs_list[i] is not None:
+                ns = next_s_vecs[i].to(DEVICE).unsqueeze(0).expand(next_a_vecs_list[i].size(0), -1)
+                na = next_a_vecs_list[i].to(DEVICE)
+                max_next_qs[i] = target_net(ns, na).max()
+        targets = r_batch + GAMMA * (1.0 - d_batch) * max_next_qs
+
+    loss = loss_fn(q_preds, targets)
+    optimizer.zero_grad()
+    loss.backward()
+    nn.utils.clip_grad_norm_(q_net.parameters(), 1.0)
+    optimizer.step()
 
 
 def _state_to_bytes_key(state_obj):
@@ -244,45 +338,50 @@ def record_checkpoint(env, obs_text, score, state_key, force=False):
         state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
 
 
-def save_training_state(filepath, episode, visited_rooms, global_best_score):
+def save_training_state(filepath, episode, total_steps, visited_rooms, global_best_score):
     payload = {
         "episode": episode,
-        "q_table": dict(q_table),
+        "total_steps": total_steps,
+        "q_net": q_net.state_dict(),
+        "target_net": target_net.state_dict(),
+        "optimizer": optimizer.state_dict(),
         "visit_counts": dict(visit_counts),
         "state_visit_counts": dict(state_visit_counts),
         "state_checkpoint_buffer": state_checkpoint_buffer,
         "visited_rooms": visited_rooms,
+        "visited_state_keys": visited_state_keys,
         "global_best_score": global_best_score,
     }
     tmp_path = filepath + ".tmp"
-    with gzip.open(tmp_path, "wb", compresslevel=3) as f:
-        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    torch.save(payload, tmp_path)
     os.replace(tmp_path, filepath)
 
 
 def load_training_state(filepath):
-    global q_table, visit_counts, state_visit_counts
-    global state_checkpoint_buffer, state_checkpoint_keys, visited_state_keys
+    global visit_counts, state_visit_counts, state_checkpoint_buffer
+    global state_checkpoint_keys, visited_state_keys
 
     if not os.path.exists(filepath):
-        return 0, set(), 0
+        return 0, 0, set(), 0
 
-    with gzip.open(filepath, "rb") as f:
-        payload = pickle.load(f)
+    payload = torch.load(filepath, map_location=DEVICE, weights_only=False)
+    q_net.load_state_dict(payload["q_net"])
+    target_net.load_state_dict(payload["target_net"])
+    optimizer.load_state_dict(payload["optimizer"])
 
-    q_table = defaultdict(float, payload.get("q_table", {}))
     visit_counts = defaultdict(int, payload.get("visit_counts", {}))
     state_visit_counts = defaultdict(int, payload.get("state_visit_counts", {}))
-    visited_state_keys = {k[0] for k in q_table.keys()}
+    visited_state_keys = set(payload.get("visited_state_keys", set()))
     state_checkpoint_buffer = payload.get("state_checkpoint_buffer", [])
     state_checkpoint_keys = {
         _state_to_bytes_key(entry[0]) for entry in state_checkpoint_buffer
     }
     last_episode = payload.get("episode", 0)
-    visited_rooms = payload.get("visited_rooms", set())
+    total_steps = payload.get("total_steps", 0)
+    visited_rooms = set(payload.get("visited_rooms", set()))
     global_best_score = min(MAX_POSSIBLE_SCORE, payload.get("global_best_score", 0))
 
-    return last_episode, visited_rooms, global_best_score
+    return last_episode, total_steps, visited_rooms, global_best_score
 
 
 def save_walkthrough(score, episode, action_history):
@@ -294,21 +393,22 @@ def save_walkthrough(score, episode, action_history):
 
 def train_agent():
     env = FrotzEnv(ROM_PATH, seed=-1)
+    print(f"Using device: {DEVICE}", flush=True)
 
-    last_episode, visited_rooms, global_best_score = load_training_state(CHECKPOINT_FILE)
+    last_episode, total_steps, visited_rooms, global_best_score = load_training_state(CHECKPOINT_FILE)
     start_episode = last_episode + 1
     end_episode = last_episode + ADDITIONAL_EPISODES
 
     if last_episode > 0:
         print(
-            f"Resumed from {CHECKPOINT_FILE} at episode {start_episode} | "
-            f"Q-entries: {len(q_table)} | Mapped Rooms: {len(visited_rooms)} | "
-            f"Checkpoints: {len(state_checkpoint_buffer)} | Best Score: {global_best_score}",
+            f"Resumed DQN from {CHECKPOINT_FILE} at episode {start_episode} | "
+            f"Mapped Rooms: {len(visited_rooms)} | Checkpoints: {len(state_checkpoint_buffer)} | "
+            f"Best Score: {global_best_score}",
             flush=True,
         )
     else:
         print(
-            f"No checkpoint found. Starting fresh for {ADDITIONAL_EPISODES:,} episodes.",
+            f"No DQN checkpoint found. Starting fresh for {ADDITIONAL_EPISODES:,} episodes.",
             flush=True,
         )
 
@@ -321,7 +421,6 @@ def train_agent():
                 global_best_score = episode_score
 
             action_history = []
-            episode_trajectory = []
             episode_scored_actions = set()
             restored_from_snapshot = False
 
@@ -346,12 +445,13 @@ def train_agent():
 
             for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
+                s_vec = hash_text(state_key, STATE_DIM)
                 legal_actions, valid_set = get_actions_for_state(env, state_key)
 
                 if random.random() < epsilon:
                     action = random.choice(legal_actions)
                 else:
-                    action = select_puct_action(state_key, legal_actions, valid_set)
+                    action = select_puct_action(state_key, s_vec, legal_actions, valid_set)
 
                 recent_actions.append(action)
                 is_looping = (
@@ -362,6 +462,7 @@ def train_agent():
                 if is_looping:
                     action = random.choice(legal_actions)
 
+                a_vec = hash_text(action, ACTION_DIM)
                 state_visit_counts[state_key] += 1
                 visit_counts[(state_key, action)] += 1
 
@@ -371,6 +472,7 @@ def train_agent():
                 new_score = get_current_score(env, step_score, episode_score)
 
                 next_state_key = get_state_key(env, next_obs_text)
+                next_s_vec = hash_text(next_state_key, STATE_DIM)
                 room_key = get_room_key(next_obs_text)
 
                 intrinsic_reward = 0.0
@@ -401,7 +503,6 @@ def train_agent():
                 elif score_delta < 0:
                     score_reward = score_delta * 25.0
                 else:
-                    # Blocks infinite farming of the same (state, action) in one episode
                     score_reward = 0.0
 
                 death_penalty = (
@@ -412,30 +513,30 @@ def train_agent():
                 reward = score_reward + intrinsic_reward + death_penalty
 
                 next_legal, _ = get_actions_for_state(env, next_state_key)
-                max_next_q = (
-                    max([q_table[(next_state_key, a)] for a in next_legal])
+                next_a_vecs = (
+                    torch.stack([hash_text(a, ACTION_DIM) for a in next_legal])
                     if (next_legal and not done)
-                    else 0.0
+                    else None
                 )
-                current_q = q_table[(state_key, action)]
-                q_table[(state_key, action)] = current_q + LEARNING_RATE * (
-                    reward + GAMMA * max_next_q - current_q
-                )
+                replay_buffer.append((s_vec, a_vec, reward, next_s_vec, next_a_vecs, done))
 
-                episode_trajectory.append((state_key, action, reward))
+                total_steps += 1
+                if total_steps % TRAIN_EVERY_STEPS == 0:
+                    train_dqn_step()
+                if total_steps % TARGET_SYNC_STEPS == 0:
+                    target_net.load_state_dict(q_net.state_dict())
 
                 checkpoint_threshold = max(36, global_best_score - 15)
-                # Only update the real Best Score & walkthrough on clean runs from env.reset()
                 if not restored_from_snapshot and new_score > global_best_score:
                     global_best_score = new_score
                     record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
                     save_training_state(
-                        CHECKPOINT_FILE, episode, visited_rooms, global_best_score
+                        CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
                     )
                     save_walkthrough(global_best_score, episode, action_history)
                     print(
                         f"*** NEW CLEAN BEST SCORE: {global_best_score} at Episode {episode} "
-                        f"(Checkpoint saved) ***",
+                        f"(DQN Checkpoint saved) ***",
                         flush=True,
                     )
                 elif is_new_room and new_score >= checkpoint_threshold:
@@ -447,15 +548,10 @@ def train_agent():
                 if done or steps_without_novelty >= 200:
                     break
 
-            G = 0.0
-            for s_k, a_k, r_k in reversed(episode_trajectory):
-                G = r_k + GAMMA * G
-                q_table[(s_k, a_k)] += BACKWARD_LR * (G - q_table[(s_k, a_k)])
-
             if episode % 50 == 0:
                 print(
                     f"[EPISODE {episode}] | Mapped Rooms: {len(visited_rooms)} | "
-                    f"Checkpoints: {len(state_checkpoint_buffer)} | Q-States: {len(q_table)} | "
+                    f"Checkpoints: {len(state_checkpoint_buffer)} | Replay: {len(replay_buffer)} | "
                     f"Score: {episode_score} | Best: {global_best_score} | "
                     f"Eps: {epsilon:.3f} | Steps: {step + 1}",
                     flush=True,
@@ -463,12 +559,14 @@ def train_agent():
 
             if episode % SAVE_EVERY_EPISODES == 0:
                 save_training_state(
-                    CHECKPOINT_FILE, episode, visited_rooms, global_best_score
+                    CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
                 )
 
     except KeyboardInterrupt:
-        print("\nInterrupted by user! Saving checkpoint before exit...", flush=True)
-        save_training_state(CHECKPOINT_FILE, episode, visited_rooms, global_best_score)
+        print("\nInterrupted by user! Saving DQN checkpoint before exit...", flush=True)
+        save_training_state(
+            CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
+        )
         print(f"Saved cleanly at episode {episode} to {CHECKPOINT_FILE}.", flush=True)
 
 
