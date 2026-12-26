@@ -334,6 +334,8 @@ def train_agent():
             steps_without_novelty = 0
             step = 0
 
+            episode_scored_actions = set()
+
             for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
                 legal_actions, valid_set = get_actions_for_state(env, state_key)
@@ -381,12 +383,22 @@ def train_agent():
                 else:
                     steps_without_novelty += 1
 
+                # Replace your existing reward calculation with:
                 score_delta = new_score - episode_score
                 if score_delta != 0:
                     steps_without_novelty = 0
 
+                if score_delta > 0 and (state_key, action) not in episode_scored_actions:
+                    episode_scored_actions.add((state_key, action))
+                    score_reward = score_delta * 25.0
+                elif score_delta < 0:
+                    score_reward = score_delta * 25.0
+                else:
+                    # Blocks infinite farming of the same (state, action) in one episode
+                    score_reward = 0.0
+
                 death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE) else 0.0
-                reward = (score_delta * 25.0) + intrinsic_reward + death_penalty
+                reward = score_reward + intrinsic_reward + death_penalty
 
                 next_legal, _ = get_actions_for_state(env, next_state_key)
                 max_next_q = (
