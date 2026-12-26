@@ -29,6 +29,8 @@ FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
 MAX_POSSIBLE_SCORE = 350
 
+BLOCKED_ACTIONS = {"script", "transcript", "unscript"}
+
 FALLBACK_ACTIONS = [
     "north", "south", "east", "west", "up", "down", "in", "out",
     "ne", "nw", "se", "sw",
@@ -136,7 +138,13 @@ def get_actions_for_state(env, state_key):
         except Exception:
             valid = []
 
-    valid = [a for a in valid if a not in {"script", "transcript", "unscript"}]
+    # Filter out transcript commands and known advent.z5 infinite score-farm loops
+    valid = [
+        a for a in valid
+        if a not in BLOCKED_ACTIONS
+        and not (a.startswith("give ") and "dwarf" in a)
+        and "push rug" not in a
+    ]
 
     valid_set = set(valid)
     actions = list(dict.fromkeys(list(valid) + FALLBACK_ACTIONS))
@@ -277,10 +285,9 @@ def load_training_state(filepath):
     return last_episode, visited_rooms, global_best_score
 
 
-def save_walkthrough(score, episode, action_history, restored_from_snapshot=False):
-    tag = " (from snapshot)" if restored_from_snapshot else ""
+def save_walkthrough(score, episode, action_history):
     with open(WALKTHROUGH_FILE, "w", encoding="utf-8") as f:
-        f.write(f"# Best Score: {score} (Episode {episode}){tag}\n")
+        f.write(f"# Best Clean Score: {score} (Episode {episode})\n")
         for act in action_history:
             f.write(f"{act}\n")
 
@@ -315,6 +322,7 @@ def train_agent():
 
             action_history = []
             episode_trajectory = []
+            episode_scored_actions = set()
             restored_from_snapshot = False
 
             if state_checkpoint_buffer and random.random() < 0.55:
@@ -335,8 +343,6 @@ def train_agent():
             episode_seen_states = set()
             steps_without_novelty = 0
             step = 0
-
-            episode_scored_actions = set()
 
             for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
@@ -385,7 +391,6 @@ def train_agent():
                 else:
                     steps_without_novelty += 1
 
-                # Replace your existing reward calculation with:
                 score_delta = new_score - episode_score
                 if score_delta != 0:
                     steps_without_novelty = 0
@@ -399,7 +404,11 @@ def train_agent():
                     # Blocks infinite farming of the same (state, action) in one episode
                     score_reward = 0.0
 
-                death_penalty = -25.0 if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE) else 0.0
+                death_penalty = (
+                    -25.0
+                    if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE)
+                    else 0.0
+                )
                 reward = score_reward + intrinsic_reward + death_penalty
 
                 next_legal, _ = get_actions_for_state(env, next_state_key)
@@ -416,17 +425,16 @@ def train_agent():
                 episode_trajectory.append((state_key, action, reward))
 
                 checkpoint_threshold = max(36, global_best_score - 15)
-                if new_score > global_best_score:
+                # Only update the real Best Score & walkthrough on clean runs from env.reset()
+                if not restored_from_snapshot and new_score > global_best_score:
                     global_best_score = new_score
                     record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
                     save_training_state(
                         CHECKPOINT_FILE, episode, visited_rooms, global_best_score
                     )
-                    save_walkthrough(
-                        global_best_score, episode, action_history, restored_from_snapshot
-                    )
+                    save_walkthrough(global_best_score, episode, action_history)
                     print(
-                        f"*** NEW BEST SCORE: {global_best_score} at Episode {episode} "
+                        f"*** NEW CLEAN BEST SCORE: {global_best_score} at Episode {episode} "
                         f"(Checkpoint saved) ***",
                         flush=True,
                     )
