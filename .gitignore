@@ -43,6 +43,7 @@ Thumbs.db
 *.gz
 *.gz.tmp
 *.pkl.gz
+*.pt.tmp
 
 # Log files
 *.log

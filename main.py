@@ -22,10 +22,11 @@ STATE_DIM = 512
 ACTION_DIM = 128
 
 GAMMA = 0.99
+MC_BLEND = 0.35             # lc0-style blend of episode discounted return G_t with 1-step TD target
 LEARNING_RATE = 1e-3
 BATCH_SIZE = 64
 REPLAY_CAPACITY = 50_000
-TRAIN_EVERY_STEPS = 4
+TRAIN_EVERY_STEPS = 16      # 4x fewer backward passes for much faster episodes
 TARGET_SYNC_STEPS = 1000
 C_PUCT = 1.0
 
@@ -33,7 +34,8 @@ EPS_START = 0.25
 EPS_END = 0.05
 EPS_DECAY_EPISODES = 25_000
 
-MAX_STEPS = 5000
+MAX_STEPS = 1000
+NOVELTY_PATIENCE = 150
 ELITE_CHECKPOINTS = 50
 FRONTIER_CHECKPOINTS = 100
 MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
@@ -118,7 +120,7 @@ target_net.eval()
 optimizer = optim.Adam(q_net.parameters(), lr=LEARNING_RATE)
 loss_fn = nn.SmoothL1Loss()
 
-# Replay buffer stores: (s_vec, a_vec, reward, next_s_vec, next_a_vecs, done)
+# Replay buffer stores: (s_vec, a_vec, reward, next_s_vec, next_a_vecs, done, mc_return)
 replay_buffer = deque(maxlen=REPLAY_CAPACITY)
 
 visit_counts = defaultdict(int)
@@ -252,12 +254,13 @@ def train_dqn_step():
         return
 
     batch = random.sample(replay_buffer, BATCH_SIZE)
-    s_vecs, a_vecs, rewards, next_s_vecs, next_a_vecs_list, dones = zip(*batch)
+    s_vecs, a_vecs, rewards, next_s_vecs, next_a_vecs_list, dones, mc_returns = zip(*batch)
 
     s_batch = torch.stack(s_vecs).to(DEVICE)
     a_batch = torch.stack(a_vecs).to(DEVICE)
     r_batch = torch.tensor(rewards, dtype=torch.float32, device=DEVICE)
     d_batch = torch.tensor(dones, dtype=torch.float32, device=DEVICE)
+    mc_batch = torch.tensor(mc_returns, dtype=torch.float32, device=DEVICE)
 
     q_preds = q_net(s_batch, a_batch)
 
@@ -268,7 +271,8 @@ def train_dqn_step():
                 ns = next_s_vecs[i].to(DEVICE).unsqueeze(0).expand(next_a_vecs_list[i].size(0), -1)
                 na = next_a_vecs_list[i].to(DEVICE)
                 max_next_qs[i] = target_net(ns, na).max()
-        targets = r_batch + GAMMA * (1.0 - d_batch) * max_next_qs
+        td_targets = r_batch + GAMMA * (1.0 - d_batch) * max_next_qs
+        targets = (1.0 - MC_BLEND) * td_targets + MC_BLEND * mc_batch
 
     loss = loss_fn(q_preds, targets)
     optimizer.zero_grad()
@@ -421,6 +425,7 @@ def train_agent():
                 global_best_score = episode_score
 
             action_history = []
+            episode_trajectory = []
             episode_scored_actions = set()
             restored_from_snapshot = False
 
@@ -518,7 +523,7 @@ def train_agent():
                     if (next_legal and not done)
                     else None
                 )
-                replay_buffer.append((s_vec, a_vec, reward, next_s_vec, next_a_vecs, done))
+                episode_trajectory.append((s_vec, a_vec, reward, next_s_vec, next_a_vecs, done))
 
                 total_steps += 1
                 if total_steps % TRAIN_EVERY_STEPS == 0:
@@ -545,8 +550,14 @@ def train_agent():
                 episode_score = new_score
                 obs_text = next_obs_text
 
-                if done or steps_without_novelty >= 200:
+                if done or steps_without_novelty >= NOVELTY_PATIENCE:
                     break
+
+            # --- lc0-style Backward Discounted Return Backup into Replay Buffer ---
+            G = 0.0
+            for s_v, a_v, r_v, ns_v, na_v, d_v in reversed(episode_trajectory):
+                G = r_v + GAMMA * G
+                replay_buffer.append((s_v, a_v, r_v, ns_v, na_v, d_v, G))
 
             if episode % 50 == 0:
                 print(
