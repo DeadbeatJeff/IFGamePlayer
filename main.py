@@ -13,6 +13,7 @@ from jericho import FrotzEnv
 ROM_PATH = "advent.z5"
 CHECKPOINT_FILE = "advent_dqn_checkpoint.pt"
 WALKTHROUGH_FILE = "best_walkthrough.txt"
+SNAP_WALKTHROUGH_FILE = "best_snapshot_walkthrough.txt"
 
 ADDITIONAL_EPISODES = 100_000
 SAVE_EVERY_EPISODES = 500
@@ -22,17 +23,17 @@ STATE_DIM = 512
 ACTION_DIM = 128
 
 GAMMA = 0.99
-MC_BLEND = 0.35             # lc0-style blend of episode discounted return G_t with 1-step TD target
-LEARNING_RATE = 1e-3
+MC_BLEND = 0.15             # Lowered from 0.35 for much lower target variance
+LEARNING_RATE = 5e-4        # Slightly smoother Adam updates
 BATCH_SIZE = 64
 REPLAY_CAPACITY = 50_000
-TRAIN_EVERY_STEPS = 16      # 4x fewer backward passes for much faster episodes
+TRAIN_EVERY_STEPS = 16
 TARGET_SYNC_STEPS = 1000
-C_PUCT = 1.0
+C_PUCT = 1.25
 
-EPS_START = 0.25
+EPS_START = 0.15            # Fresh exploration boost for this session
 EPS_END = 0.05
-EPS_DECAY_EPISODES = 25_000
+EPS_DECAY_EPISODES = 50_000
 
 MAX_STEPS = 1000
 NOVELTY_PATIENCE = 150
@@ -94,7 +95,6 @@ text_vec_cache = {}
 
 
 def hash_text(text: str, dim: int) -> torch.Tensor:
-    """Fast bag-of-words feature hashing into a fixed-size normalized vector."""
     key = (text, dim)
     if key in text_vec_cache:
         return text_vec_cache[key]
@@ -148,7 +148,6 @@ def extract_obs_text(obs):
 
 
 def get_current_score(env, step_score, fallback_score):
-    """Reads score strictly within Colossal Cave's real [0, 350] range."""
     if hasattr(env, "get_score"):
         try:
             ram_score = env.get_score()
@@ -199,7 +198,6 @@ def get_actions_for_state(env, state_key):
         except Exception:
             valid = []
 
-    # Filter out transcript commands and known advent.z5 infinite score-farm loops
     valid = [
         a for a in valid
         if a not in BLOCKED_ACTIONS
@@ -342,7 +340,7 @@ def record_checkpoint(env, obs_text, score, state_key, force=False):
         state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
 
 
-def save_training_state(filepath, episode, total_steps, visited_rooms, global_best_score):
+def save_training_state(filepath, episode, total_steps, visited_rooms, global_best_score, snapshot_best_score):
     payload = {
         "episode": episode,
         "total_steps": total_steps,
@@ -355,6 +353,7 @@ def save_training_state(filepath, episode, total_steps, visited_rooms, global_be
         "visited_rooms": visited_rooms,
         "visited_state_keys": visited_state_keys,
         "global_best_score": global_best_score,
+        "snapshot_best_score": snapshot_best_score,
     }
     tmp_path = filepath + ".tmp"
     torch.save(payload, tmp_path)
@@ -366,7 +365,7 @@ def load_training_state(filepath):
     global state_checkpoint_keys, visited_state_keys
 
     if not os.path.exists(filepath):
-        return 0, 0, set(), 0
+        return 0, 0, set(), 0, 0
 
     payload = torch.load(filepath, map_location=DEVICE, weights_only=False)
     q_net.load_state_dict(payload["q_net"])
@@ -384,13 +383,17 @@ def load_training_state(filepath):
     total_steps = payload.get("total_steps", 0)
     visited_rooms = set(payload.get("visited_rooms", set()))
     global_best_score = min(MAX_POSSIBLE_SCORE, payload.get("global_best_score", 0))
+    snapshot_best_score = min(
+        MAX_POSSIBLE_SCORE,
+        payload.get("snapshot_best_score", max([e[2] for e in state_checkpoint_buffer], default=global_best_score)),
+    )
 
-    return last_episode, total_steps, visited_rooms, global_best_score
+    return last_episode, total_steps, visited_rooms, global_best_score, snapshot_best_score
 
 
-def save_walkthrough(score, episode, action_history):
-    with open(WALKTHROUGH_FILE, "w", encoding="utf-8") as f:
-        f.write(f"# Best Clean Score: {score} (Episode {episode})\n")
+def save_walkthrough(filepath, label, score, episode, action_history):
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(f"# {label}: {score} (Episode {episode})\n")
         for act in action_history:
             f.write(f"{act}\n")
 
@@ -399,7 +402,7 @@ def train_agent():
     env = FrotzEnv(ROM_PATH, seed=-1)
     print(f"Using device: {DEVICE}", flush=True)
 
-    last_episode, total_steps, visited_rooms, global_best_score = load_training_state(CHECKPOINT_FILE)
+    last_episode, total_steps, visited_rooms, global_best_score, snapshot_best_score = load_training_state(CHECKPOINT_FILE)
     start_episode = last_episode + 1
     end_episode = last_episode + ADDITIONAL_EPISODES
 
@@ -407,7 +410,7 @@ def train_agent():
         print(
             f"Resumed DQN from {CHECKPOINT_FILE} at episode {start_episode} | "
             f"Mapped Rooms: {len(visited_rooms)} | Checkpoints: {len(state_checkpoint_buffer)} | "
-            f"Best Score: {global_best_score}",
+            f"Clean Best: {global_best_score} | Snap Best: {snapshot_best_score}",
             flush=True,
         )
     else:
@@ -504,14 +507,14 @@ def train_agent():
 
                 if score_delta > 0 and (state_key, action) not in episode_scored_actions:
                     episode_scored_actions.add((state_key, action))
-                    score_reward = score_delta * 25.0
+                    score_reward = score_delta * 1.0      # Rescaled for stable DQN gradients
                 elif score_delta < 0:
-                    score_reward = score_delta * 25.0
+                    score_reward = score_delta * 1.0
                 else:
                     score_reward = 0.0
 
                 death_penalty = (
-                    -25.0
+                    -5.0
                     if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE)
                     else 0.0
                 )
@@ -531,17 +534,32 @@ def train_agent():
                 if total_steps % TARGET_SYNC_STEPS == 0:
                     target_net.load_state_dict(q_net.state_dict())
 
-                checkpoint_threshold = max(36, global_best_score - 15)
+                checkpoint_threshold = max(global_best_score, snapshot_best_score - 10)
                 if not restored_from_snapshot and new_score > global_best_score:
                     global_best_score = new_score
+                    snapshot_best_score = max(snapshot_best_score, new_score)
                     record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
                     save_training_state(
-                        CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
+                        CHECKPOINT_FILE, episode, total_steps, visited_rooms,
+                        global_best_score, snapshot_best_score
                     )
-                    save_walkthrough(global_best_score, episode, action_history)
+                    save_walkthrough(WALKTHROUGH_FILE, "Best Clean Score", global_best_score, episode, action_history)
                     print(
                         f"*** NEW CLEAN BEST SCORE: {global_best_score} at Episode {episode} "
                         f"(DQN Checkpoint saved) ***",
+                        flush=True,
+                    )
+                elif restored_from_snapshot and new_score > snapshot_best_score:
+                    snapshot_best_score = new_score
+                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
+                    save_training_state(
+                        CHECKPOINT_FILE, episode, total_steps, visited_rooms,
+                        global_best_score, snapshot_best_score
+                    )
+                    save_walkthrough(SNAP_WALKTHROUGH_FILE, "Best Snapshot Score", snapshot_best_score, episode, action_history)
+                    print(
+                        f"*** NEW SNAPSHOT BEST SCORE: {snapshot_best_score} at Episode {episode} "
+                        f"(Elite Checkpoint saved) ***",
                         flush=True,
                     )
                 elif is_new_room and new_score >= checkpoint_threshold:
@@ -553,7 +571,6 @@ def train_agent():
                 if done or steps_without_novelty >= NOVELTY_PATIENCE:
                     break
 
-            # --- lc0-style Backward Discounted Return Backup into Replay Buffer ---
             G = 0.0
             for s_v, a_v, r_v, ns_v, na_v, d_v in reversed(episode_trajectory):
                 G = r_v + GAMMA * G
@@ -563,20 +580,22 @@ def train_agent():
                 print(
                     f"[EPISODE {episode}] | Mapped Rooms: {len(visited_rooms)} | "
                     f"Checkpoints: {len(state_checkpoint_buffer)} | Replay: {len(replay_buffer)} | "
-                    f"Score: {episode_score} | Best: {global_best_score} | "
-                    f"Eps: {epsilon:.3f} | Steps: {step + 1}",
+                    f"Score: {episode_score} | CleanBest: {global_best_score} | "
+                    f"SnapBest: {snapshot_best_score} | Eps: {epsilon:.3f} | Steps: {step + 1}",
                     flush=True,
                 )
 
             if episode % SAVE_EVERY_EPISODES == 0:
                 save_training_state(
-                    CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
+                    CHECKPOINT_FILE, episode, total_steps, visited_rooms,
+                    global_best_score, snapshot_best_score
                 )
 
     except KeyboardInterrupt:
         print("\nInterrupted by user! Saving DQN checkpoint before exit...", flush=True)
         save_training_state(
-            CHECKPOINT_FILE, episode, total_steps, visited_rooms, global_best_score
+            CHECKPOINT_FILE, episode, total_steps, visited_rooms,
+            global_best_score, snapshot_best_score
         )
         print(f"Saved cleanly at episode {episode} to {CHECKPOINT_FILE}.", flush=True)
 
