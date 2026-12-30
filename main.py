@@ -131,6 +131,12 @@ checkpoint_visit_counts = defaultdict(int)
 visited_state_keys = set()
 action_cache = {}
 valid_actions_cache = {}
+room_action_map = defaultdict(set)  # Maps room_key -> set of mapped actions
+
+
+def get_action_space_size():
+    """Returns the sum across all mapped rooms of the number of unique mapped actions per room."""
+    return sum(len(actions) for actions in room_action_map.values())
 
 
 def get_epsilon(session_episode):
@@ -187,9 +193,13 @@ def get_room_key(obs_text):
     return (lines[0] if lines else obs_text.strip())[:50]
 
 
-def get_actions_for_state(env, state_key):
+def get_actions_for_state(env, state_key, room_key=None):
     if state_key in action_cache:
-        return action_cache[state_key], valid_actions_cache[state_key]
+        actions = action_cache[state_key]
+        valid_set = valid_actions_cache[state_key]
+        if room_key is not None:
+            room_action_map[room_key].update(actions)
+        return actions, valid_set
 
     valid = []
     if hasattr(env, "get_valid_actions"):
@@ -209,6 +219,8 @@ def get_actions_for_state(env, state_key):
     actions = list(dict.fromkeys(list(valid) + FALLBACK_ACTIONS))
     action_cache[state_key] = actions
     valid_actions_cache[state_key] = valid_set
+    if room_key is not None:
+        room_action_map[room_key].update(actions)
     return actions, valid_set
 
 
@@ -352,6 +364,7 @@ def save_training_state(filepath, episode, total_steps, visited_rooms, global_be
         "state_checkpoint_buffer": state_checkpoint_buffer,
         "visited_rooms": visited_rooms,
         "visited_state_keys": visited_state_keys,
+        "room_action_map": {k: set(v) for k, v in room_action_map.items()},
         "global_best_score": global_best_score,
         "snapshot_best_score": snapshot_best_score,
     }
@@ -362,7 +375,7 @@ def save_training_state(filepath, episode, total_steps, visited_rooms, global_be
 
 def load_training_state(filepath):
     global visit_counts, state_visit_counts, state_checkpoint_buffer
-    global state_checkpoint_keys, visited_state_keys
+    global state_checkpoint_keys, visited_state_keys, room_action_map
 
     if not os.path.exists(filepath):
         return 0, 0, set(), 0, 0
@@ -375,6 +388,10 @@ def load_training_state(filepath):
     visit_counts = defaultdict(int, payload.get("visit_counts", {}))
     state_visit_counts = defaultdict(int, payload.get("state_visit_counts", {}))
     visited_state_keys = set(payload.get("visited_state_keys", set()))
+    room_action_map = defaultdict(
+        set,
+        {k: set(v) for k, v in payload.get("room_action_map", {}).items()},
+    )
     state_checkpoint_buffer = payload.get("state_checkpoint_buffer", [])
     state_checkpoint_keys = {
         _state_to_bytes_key(entry[0]) for entry in state_checkpoint_buffer
@@ -393,9 +410,11 @@ def load_training_state(filepath):
 
 def save_walkthrough(filepath, label, score, episode, action_history):
     with open(filepath, "w", encoding="utf-8") as f:
-        f.write(f"# {label}: {score} (Episode {episode})\n")
+        f.write(f"# {label}: {score} (Episode {episode})
+")
         for act in action_history:
-            f.write(f"{act}\n")
+            f.write(f"{act}
+")
 
 
 def train_agent():
@@ -409,7 +428,8 @@ def train_agent():
     if last_episode > 0:
         print(
             f"Resumed DQN from {CHECKPOINT_FILE} at episode {start_episode} | "
-            f"Mapped Rooms: {len(visited_rooms)} | Checkpoints: {len(state_checkpoint_buffer)} | "
+            f"Mapped Rooms: {len(visited_rooms)} | Action Space: {get_action_space_size()} | "
+            f"Checkpoints: {len(state_checkpoint_buffer)} | "
             f"Clean Best: {global_best_score} | Snap Best: {snapshot_best_score}",
             flush=True,
         )
@@ -453,8 +473,9 @@ def train_agent():
 
             for step in range(MAX_STEPS):
                 state_key = get_state_key(env, obs_text)
+                curr_room_key = get_room_key(obs_text)
                 s_vec = hash_text(state_key, STATE_DIM)
-                legal_actions, valid_set = get_actions_for_state(env, state_key)
+                legal_actions, valid_set = get_actions_for_state(env, state_key, room_key=curr_room_key)
 
                 if random.random() < epsilon:
                     action = random.choice(legal_actions)
@@ -520,7 +541,7 @@ def train_agent():
                 )
                 reward = score_reward + intrinsic_reward + death_penalty
 
-                next_legal, _ = get_actions_for_state(env, next_state_key)
+                next_legal, _ = get_actions_for_state(env, next_state_key, room_key=room_key)
                 next_a_vecs = (
                     torch.stack([hash_text(a, ACTION_DIM) for a in next_legal])
                     if (next_legal and not done)
@@ -579,6 +600,7 @@ def train_agent():
             if episode % 50 == 0:
                 print(
                     f"[EPISODE {episode}] | Mapped Rooms: {len(visited_rooms)} | "
+                    f"Action Space: {get_action_space_size()} | "
                     f"Checkpoints: {len(state_checkpoint_buffer)} | Replay: {len(replay_buffer)} | "
                     f"Score: {episode_score} | CleanBest: {global_best_score} | "
                     f"SnapBest: {snapshot_best_score} | Eps: {epsilon:.3f} | Steps: {step + 1}",
@@ -592,7 +614,8 @@ def train_agent():
                 )
 
     except KeyboardInterrupt:
-        print("\nInterrupted by user! Saving DQN checkpoint before exit...", flush=True)
+        print("
+Interrupted by user! Saving DQN checkpoint before exit...", flush=True)
         save_training_state(
             CHECKPOINT_FILE, episode, total_steps, visited_rooms,
             global_best_score, snapshot_best_score
