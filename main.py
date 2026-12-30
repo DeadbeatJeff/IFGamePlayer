@@ -410,10 +410,9 @@ def load_training_state(filepath):
 
 def save_walkthrough(filepath, label, score, episode, action_history):
     with open(filepath, "w", encoding="utf-8") as f:
-        f.write(f"# {label}: {score} (Episode {episode})
-")
+        f.write(f"# {label}: {score} (Episode {episode})\n")
         for act in action_history:
-            f.write(f"{act}
+            f.write(f"{act}\n")
 ")
 
 
@@ -614,8 +613,7 @@ def train_agent():
                 )
 
     except KeyboardInterrupt:
-        print("
-Interrupted by user! Saving DQN checkpoint before exit...", flush=True)
+        print("\nInterrupted by user! Saving DQN checkpoint before exit...", flush=True)
         save_training_state(
             CHECKPOINT_FILE, episode, total_steps, visited_rooms,
             global_best_score, snapshot_best_score
