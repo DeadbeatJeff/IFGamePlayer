@@ -413,7 +413,6 @@ def save_walkthrough(filepath, label, score, episode, action_history):
         f.write(f"# {label}: {score} (Episode {episode})\n")
         for act in action_history:
             f.write(f"{act}\n")
-")
 
 
 def train_agent():
