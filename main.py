@@ -15,7 +15,7 @@ CHECKPOINT_FILE = "advent_dqn_checkpoint.pt"
 WALKTHROUGH_FILE = "best_walkthrough.txt"
 SNAP_WALKTHROUGH_FILE = "best_snapshot_walkthrough.txt"
 
-ADDITIONAL_EPISODES = 100_000
+ADDITIONAL_EPISODES = 1000000
 SAVE_EVERY_EPISODES = 500
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
