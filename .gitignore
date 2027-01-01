@@ -39,7 +39,10 @@ Thumbs.db
 *.z5
 *.z6
 
-# GZip Files
+# Temp files
+*.tmp
+
+# GZip files
 *.gz
 *.gz.tmp
 *.pkl.gz
