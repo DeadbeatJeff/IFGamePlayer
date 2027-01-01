@@ -1,72 +1,42 @@
 # Deep-Q Learning Agent for Colossal Cave Adventure
 
-This repository contains a PyTorch implementation of a Deep Q-Network (DQN) agent designed to learn and play the classic text-based interactive fiction game **Colossal Cave Adventure** (`Advent.z5`) using `dfrotz` in a Linux environment.
+A Deep Q-Network that learns to play **Colossal Cave Adventure** (`advent.z5`) through [Jericho](https://github.com/microsoft/jericho).
 
-After training the neural network across specified episodes, the script automatically executes a deterministic walkthrough of the game using the learned policy.
+## How it works
 
----
+* **Environment:** Jericho supplies the score, inventory, legal actions and save states.
+* **Q-network:** scores each (state, action) pair from hashed words, so no language model download is needed and the action list can differ from room to room. Double DQN with a replay buffer that oversamples score changes.
+* **Exploration:** 3 of every 4 episodes restart from a remembered place (Go-Explore style) and move randomly. The fourth starts at the road and follows the network. A small bonus rewards new situations.
 
-## 📌 Overview
+The game's random seed is fixed, so results are a route through *that* seed, not general Adventure skill.
 
-* **Environment Wrapper (`FrotzEnv`):** Wraps the `dfrotz` interpreter using `pexpect` to send text commands and parse game outputs non-interactively.
-* **State Representation:** Converts unstructured game text responses into high-dimensional semantic embeddings using Sentence Transformers (`all-MiniLM-L6-v2`).
-* **Deep Q-Network:** A multi-layer perceptron (MLP) mapping text embeddings to expected Q-values across a discrete set of classic interactive fiction actions.
-* **Automatic Walkthrough:** Runs a post-training evaluation step ($\epsilon = 0$) that prints a step-by-step trace of the agent's actions and game responses.
-
----
-
-## 🛠️ Prerequisites & Setup
-
-### 1. System Dependencies (Ubuntu 24.04 LTS)
-
-Ensure system packages including `frotz` (which provides `dfrotz`) are installed:
+## Setup (Ubuntu 26.04)
 
 ```bash
-sudo apt update
-sudo apt install -y frotz python3-pip python3-venv
-```
-
-### 2. Python Environment
-
-Set up a virtual environment and install required libraries:
-
-```bash
+sudo apt install -y build-essential libffi-dev python3-dev python3-venv
 python3 -m venv dqn_env
 source dqn_env/bin/activate
-pip install torch sentence-transformers pexpect numpy
+pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 ```
 
----
-
-## 🚀 Usage
-
-### 1. Game File Placement
-
-Place your Z-machine game file (e.g., `Advent.z5`) in the repository root directory or specify its path at launch.
-
-### 2. Run Training & Walkthrough
-
-Execute the main script:
+## Usage
 
 ```bash
-python3 main.py --game-path Advent.z5 --frotz-bin dfrotz
+python main.py --game-path advent.z5 --smoke-test   # check the setup
+python main.py --game-path advent.z5 --minutes 60   # train (Ctrl-C stops and saves)
+python main.py --game-path advent.z5 --replay runs/best.txt
 ```
 
-### Command Line Options
-
-| Argument | Description | Default |
+| Option | Meaning | Default |
 | :--- | :--- | :--- |
-| `--game-path` | Path to the Z-machine game file (`.z5`, `.z8`, etc.) | Auto-detects `Advent.z5` |
-| `--frotz-bin` | Name or path of the Frotz executable | `dfrotz` |
+| `--episodes` | Training episodes | 20000 |
+| `--max-steps` | Moves per episode | 50 |
+| `--minutes` | Time limit for training (0 = none) | 0 |
+| `--seed` | Game and training seed (use the same one for `--replay`) | 5 |
+| `--out` | Folder for `model.pt` and `best.txt` | `runs` |
 
----
-
-## 🔁 Workflow
-
-1. **Training Phase:** The agent explores the text environment via epsilon-greedy action selection, populating a replay memory buffer and updating the Q-network via Temporal Difference loss.
-2. **Evaluation Phase (Walkthrough):** Upon completing the training loop, the agent switches to evaluation mode (`q_net.eval()`). It operates deterministically ($\epsilon = 0$) to generate and log a full step-by-step game walkthrough.
-
----
+`best.txt` is written only once the score rises above the starting 36. Training does not resume from `model.pt`.
 
 ## 📜 License
 

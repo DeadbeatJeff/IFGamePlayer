@@ -1,624 +1,332 @@
-import hashlib
+"""Learn to play Colossal Cave (advent.z5) with Jericho and a Deep Q-Network."""
+import argparse
+import collections
 import math
-import os
 import random
-from collections import deque, defaultdict
+import re
+import time
+import zlib
+from pathlib import Path
 
 import torch
 import torch.nn as nn
-import torch.optim as optim
+import torch.nn.functional as F
 from jericho import FrotzEnv
 
-# --- 1. CONFIGURATION ---
-ROM_PATH = "advent.z5"
-CHECKPOINT_FILE = "advent_dqn_checkpoint.pt"
-WALKTHROUGH_FILE = "best_walkthrough.txt"
-SNAP_WALKTHROUGH_FILE = "best_snapshot_walkthrough.txt"
-
-ADDITIONAL_EPISODES = 1000000
-SAVE_EVERY_EPISODES = 500
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-STATE_DIM = 512
-ACTION_DIM = 128
-
-GAMMA = 0.99
-MC_BLEND = 0.15             # Lowered from 0.35 for much lower target variance
-LEARNING_RATE = 5e-4        # Slightly smoother Adam updates
-BATCH_SIZE = 64
-REPLAY_CAPACITY = 50_000
-TRAIN_EVERY_STEPS = 16
-TARGET_SYNC_STEPS = 1000
-C_PUCT = 1.25
-
-EPS_START = 0.15            # Fresh exploration boost for this session
-EPS_END = 0.05
-EPS_DECAY_EPISODES = 50_000
-
-MAX_STEPS = 1000
-NOVELTY_PATIENCE = 150
-ELITE_CHECKPOINTS = 50
-FRONTIER_CHECKPOINTS = 100
-MAX_FRONTIER_CHECKPOINTS = ELITE_CHECKPOINTS + FRONTIER_CHECKPOINTS
-MAX_POSSIBLE_SCORE = 350
-
-BLOCKED_ACTIONS = {"script", "transcript", "unscript"}
-
-FALLBACK_ACTIONS = [
-    "north", "south", "east", "west", "up", "down", "in", "out",
-    "ne", "nw", "se", "sw",
-    "look", "inventory", "score",
-    "get keys", "get lamp", "get food", "get bottle", "get cage", "get rod",
-    "get bird", "get gold", "get diamonds", "get silver", "get jewelry", "get coins",
-    "get axe", "get trident", "get eggs", "get emerald", "get pyramid",
-    "get platinum", "get vase", "get pillow", "get rug", "get spices",
-    "get chain", "get chest", "get pearl", "get magazine", "get batteries",
-    "on", "off", "light lamp", "extinguish lamp",
-    "unlock grate", "open grate", "catch bird", "free bird",
-    "throw axe", "attack dwarf", "kill dwarf", "attack troll", "attack dragon",
-    "open clam", "open oyster", "feed bear", "unlock chain", "get bear",
-    "pour water", "pour oil", "fill bottle", "drink water", "read magazine",
-    "wave rod", "rub lamp", "break mirror",
-    "xyzzy", "plugh", "plover", "fee", "fie", "foe", "foo",
-    "drop keys", "drop lamp", "drop food", "drop bottle", "drop cage", "drop rod",
-    "drop bird", "drop gold", "drop diamonds", "drop silver", "drop jewelry", "drop coins",
-    "drop axe", "drop trident", "drop eggs", "drop emerald", "drop pyramid",
-    "drop platinum", "drop vase", "drop pillow", "drop rug", "drop spices",
-    "drop chain", "drop chest", "drop pearl", "drop magazine", "drop bear"
-]
-
-LOW_PRIORITY_ACTIONS = {"look", "inventory", "score", "drop lamp", "off", "extinguish lamp"}
-HIGH_PRIORITY_VERBS = (
-    "get ", "open ", "unlock ", "attack ", "throw ", "feed ",
-    "wave ", "pour ", "fill ", "free ", "catch ", "drop "
-)
+VOCAB = 8192  # hashed vocabulary size, so no model download is needed
+# Magic words and moves that Jericho's action generator may not propose.
+EXTRA_ACTIONS = ["north", "south", "east", "west", "northeast", "northwest", "southeast",
+                 "southwest", "up", "down", "enter", "out", "xyzzy", "plugh", "plover", "wait"]
+NOVELTY_BONUS = 0.3
 
 
-# --- 2. NEURAL NETWORK (DQN) ---
+def tokens(prefix, text):
+    """Hashed words and word pairs; the prefix keeps e.g. inventory and room words apart."""
+    words = re.findall(r"[a-z0-9']+", text.lower())
+    grams = words + [f"{a}_{b}" for a, b in zip(words, words[1:])]
+    return [zlib.crc32(f"{prefix}:{g}".encode()) % VOCAB for g in grams] or [0]
+
+
+class Game:
+    """Jericho wrapper: state features, legal actions, rewards and snapshots."""
+
+    def __init__(self, path, seed):
+        self.env = FrotzEnv(str(path), seed=seed)
+        self.valid_cache = {}
+        self.portable = set()  # objects ever carried; everything else is scenery
+
+    def reset(self):
+        obs, info = self.env.reset()
+        self.score = info["score"]
+        self.obs = obs
+        return self._observe()
+
+    def _observe(self):
+        loc = self.env.get_player_location()
+        self.room = loc.num if loc else -1
+        carried = self.env.get_inventory()
+        self.portable.update(o.num for o in carried)
+        self.inventory = tuple(sorted(o.name for o in carried))
+        # "Situation" = room + state of its fixed scenery (so unlocking a door counts as progress).
+        self.situation = (self.room, tuple((o.num, bytes(o.attr)) for o in self.env.get_world_objects()
+                                           if o.parent == self.room and o.num not in self.portable))
+        # Includes item flags, so a lit lamp differs from an unlit one.
+        self.carried = tuple(sorted((o.num, bytes(o.attr)) for o in carried))
+        return (tokens("obs", self.obs)
+                + tokens("room", loc.name if loc else "unknown")
+                + tokens("inv", " ".join(self.inventory) or "nothing"))
+
+    def _action_key(self):
+        """What the legal actions depend on. Jericho's search takes ~0.5 s, so cache hard."""
+        player = self.env.get_player_object().num
+        objects = self.env.get_world_objects()
+        here = tuple(o.num for o in objects if o.parent in (self.room, player))
+        flags = b"".join(bytes(o.attr) for o in objects)  # doors, locks, lamp on/off...
+        return self.room, here, flags
+
+    def actions(self):
+        key = self._action_key()
+        if key not in self.valid_cache:
+            found = self.env.get_valid_actions()
+            self.valid_cache[key] = list(dict.fromkeys(found + EXTRA_ACTIONS))
+        return self.valid_cache[key]
+
+    def step(self, action):
+        self.obs, _, done, info = self.env.step(action)
+        delta = info["score"] - self.score
+        self.score = info["score"]
+        # Advent offers reincarnation instead of ending at once; treat death as terminal.
+        done = done or "reincarnat" in self.obs.lower()
+        return self._observe(), delta, done
+
+    def snapshot(self):
+        return self.env.get_state(), self.score, self.obs
+
+    def restore(self, snap):
+        state, self.score, self.obs = snap
+        self.env.set_state(state)
+        return self._observe()
+
+
 class QNetwork(nn.Module):
-    def __init__(self, state_dim=STATE_DIM, action_dim=ACTION_DIM):
+    """Scores (state, action) pairs, so the action set can differ in every room."""
+
+    def __init__(self, dim=128):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(state_dim + action_dim, 256),
-            nn.ReLU(),
-            nn.Linear(256, 128),
-            nn.ReLU(),
-            nn.Linear(128, 1),
-        )
+        self.state_emb = nn.EmbeddingBag(VOCAB, dim, mode="mean")
+        self.action_emb = nn.EmbeddingBag(VOCAB, dim, mode="mean")
+        self.head = nn.Sequential(nn.Linear(dim * 3, dim), nn.ReLU(), nn.Linear(dim, 1))
 
-    def forward(self, state_vec, action_vec):
-        x = torch.cat([state_vec, action_vec], dim=-1)
-        return self.net(x).squeeze(-1)
+    @staticmethod
+    def bag(emb, seqs):
+        device = emb.weight.device
+        flat = torch.tensor([t for s in seqs for t in s], device=device)
+        offsets = torch.tensor([0] + [len(s) for s in seqs[:-1]], device=device).cumsum(0)
+        return emb(flat, offsets)
 
-
-text_vec_cache = {}
-
-
-def hash_text(text: str, dim: int) -> torch.Tensor:
-    key = (text, dim)
-    if key in text_vec_cache:
-        return text_vec_cache[key]
-
-    vec = torch.zeros(dim, dtype=torch.float32)
-    for token in text.lower().split():
-        idx = int(hashlib.md5(token.encode("utf-8")).hexdigest(), 16) % dim
-        vec[idx] += 1.0
-    norm = vec.norm()
-    if norm > 0:
-        vec /= norm
-
-    if len(text_vec_cache) < 50_000:
-        text_vec_cache[key] = vec
-    return vec
+    def forward(self, states, action_lists):
+        """One tensor of Q-values per state."""
+        counts = [len(a) for a in action_lists]
+        s = self.bag(self.state_emb, states)
+        s = s.repeat_interleave(torch.tensor(counts, device=s.device), dim=0)
+        a = self.bag(self.action_emb, [x for lst in action_lists for x in lst])
+        return self.head(torch.cat([s, a, s * a], dim=1)).squeeze(1).split(counts)
 
 
-q_net = QNetwork().to(DEVICE)
-target_net = QNetwork().to(DEVICE)
-target_net.load_state_dict(q_net.state_dict())
-target_net.eval()
+class Agent:
+    def __init__(self, device, gamma=0.97):
+        self.q, self.target = QNetwork().to(device), QNetwork().to(device)
+        self.target.load_state_dict(self.q.state_dict())
+        self.optim = torch.optim.Adam(self.q.parameters(), lr=1e-3)
+        self.replay = collections.deque(maxlen=50_000)
+        self.priority = collections.deque(maxlen=5_000)  # rare score-changing steps
+        self.gamma = gamma
 
-optimizer = optim.Adam(q_net.parameters(), lr=LEARNING_RATE)
-loss_fn = nn.SmoothL1Loss()
+    def act(self, state, actions, epsilon):
+        if random.random() < epsilon:
+            return random.randrange(len(actions))
+        with torch.no_grad():
+            return int(self.q([state], [[tokens("act", a) for a in actions]])[0].argmax())
 
-# Replay buffer stores: (s_vec, a_vec, reward, next_s_vec, next_a_vecs, done, mc_return)
-replay_buffer = deque(maxlen=REPLAY_CAPACITY)
+    def remember(self, transition, scored):
+        self.replay.append(transition)
+        if scored:
+            self.priority.append(transition)
 
-visit_counts = defaultdict(int)
-state_visit_counts = defaultdict(int)
-state_checkpoint_buffer = []
-state_checkpoint_keys = set()
-checkpoint_visit_counts = defaultdict(int)
-visited_state_keys = set()
-action_cache = {}
-valid_actions_cache = {}
-room_action_map = defaultdict(set)  # Maps room_key -> set of mapped actions
+    def learn(self, batch_size=64):
+        if len(self.replay) < batch_size:
+            return
+        batch = random.sample(self.replay, batch_size * 3 // 4)
+        pool = self.priority or self.replay
+        batch += random.choices(pool, k=batch_size - len(batch))
+        states, actions, rewards, next_states, next_actions, dones = zip(*batch)
 
+        current = torch.cat(self.q(states, [[a] for a in actions]))
+        with torch.no_grad():  # Double DQN: online net picks, target net evaluates
+            online = self.q(next_states, next_actions)
+            frozen = self.target(next_states, next_actions)
+            best_next = torch.stack([f[o.argmax()] for o, f in zip(online, frozen)])
+            done = torch.tensor(dones, dtype=torch.float32, device=current.device)
+            target = torch.tensor(rewards, dtype=torch.float32, device=current.device)
+            target += self.gamma * (1 - done) * best_next
 
-def get_action_space_size():
-    """Returns the sum across all mapped rooms of the number of unique mapped actions per room."""
-    return sum(len(actions) for actions in room_action_map.values())
-
-
-def get_epsilon(session_episode):
-    if session_episode >= EPS_DECAY_EPISODES:
-        return EPS_END
-    return EPS_START - (EPS_START - EPS_END) * (session_episode / EPS_DECAY_EPISODES)
-
-
-def extract_obs_text(obs):
-    if isinstance(obs, tuple):
-        obs = obs[0]
-    if not isinstance(obs, str):
-        return str(obs)
-    return obs
-
-
-def get_current_score(env, step_score, fallback_score):
-    if hasattr(env, "get_score"):
-        try:
-            ram_score = env.get_score()
-            if isinstance(ram_score, (int, float)) and 0 <= ram_score <= MAX_POSSIBLE_SCORE:
-                return int(ram_score)
-        except Exception:
-            pass
-
-    if isinstance(step_score, (int, float)) and 0 <= step_score <= MAX_POSSIBLE_SCORE:
-        return int(step_score)
-
-    return fallback_score
+        loss = F.smooth_l1_loss(current, target)
+        self.optim.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.q.parameters(), 5.0)
+        self.optim.step()
+        with torch.no_grad():
+            for t, o in zip(self.target.parameters(), self.q.parameters()):
+                t.lerp_(o, 0.01)
 
 
-def get_inventory_signature(env):
-    if not hasattr(env, "get_inventory"):
-        return ""
+class Archive:
+    """Go-Explore style memory: restart from promising places instead of always at the road."""
+
+    def __init__(self):
+        self.cells = {}
+
+    def offer(self, game, path):
+        key = (game.situation, game.carried, game.score)
+        cell = self.cells.get(key)
+        if cell is None or len(path) < len(cell["path"]):
+            self.cells[key] = {"snap": game.snapshot(), "path": list(path), "items": len(game.inventory),
+                               "situation": game.situation,
+                               "score": game.score, "visits": cell["visits"] if cell else 0}
+
+    def sample(self):
+        cells = list(self.cells.values())
+        top = max(c["score"] for c in cells)
+        # Pick a situation first (rarely restarted ones preferred), so that one room with many
+        # dropped-object variations cannot crowd out a newly reached place.
+        places = collections.defaultdict(list)
+        for c in cells:
+            places[c["situation"]].append(c)
+        groups = list(places.values())
+        place_weights = [math.exp((max(c["score"] for c in g) - top) / 10)
+                        / math.sqrt(1 + sum(c["visits"] for c in g)) for g in groups]
+        group = random.choices(groups, place_weights)[0]
+        # Within it: carrying more (keys, lit lamp...) and less often tried is better.
+        cell = random.choices(group, [(1 + c["items"]) ** 2 / (1 + c["visits"]) for c in group])[0]
+        cell["visits"] += 1
+        return cell
+
+
+def train(game, agent, args, out):
+    archive = Archive()
+    seen = collections.Counter()
+    best_score, best_path = None, []
+    scores = collections.deque(maxlen=20)
+    epsilon, start_time = 1.0, time.time()
+
     try:
-        inv = env.get_inventory()
-        if not inv:
-            return "empty"
-        names = sorted(str(item.name).lower() for item in inv if hasattr(item, "name"))
-        return ",".join(names)[:80]
-    except Exception:
-        return ""
-
-
-def get_state_key(env, obs_text):
-    lines = [line.strip() for line in obs_text.strip().splitlines() if line.strip()]
-    header = lines[0] if lines else obs_text.strip()
-    inv_sig = get_inventory_signature(env)
-    return f"{header[:60]}|{inv_sig}"
-
-
-def get_room_key(obs_text):
-    lines = [line.strip() for line in obs_text.strip().splitlines() if line.strip()]
-    return (lines[0] if lines else obs_text.strip())[:50]
-
-
-def get_actions_for_state(env, state_key, room_key=None):
-    if state_key in action_cache:
-        actions = action_cache[state_key]
-        valid_set = valid_actions_cache[state_key]
-        if room_key is not None:
-            room_action_map[room_key].update(actions)
-        return actions, valid_set
-
-    valid = []
-    if hasattr(env, "get_valid_actions"):
-        try:
-            valid = env.get_valid_actions() or []
-        except Exception:
-            valid = []
-
-    valid = [
-        a for a in valid
-        if a not in BLOCKED_ACTIONS
-        and not (a.startswith("give ") and "dwarf" in a)
-        and "push rug" not in a
-    ]
-
-    valid_set = set(valid)
-    actions = list(dict.fromkeys(list(valid) + FALLBACK_ACTIONS))
-    action_cache[state_key] = actions
-    valid_actions_cache[state_key] = valid_set
-    if room_key is not None:
-        room_action_map[room_key].update(actions)
-    return actions, valid_set
-
-
-def action_prior(action, is_valid_jericho=False):
-    if action in LOW_PRIORITY_ACTIONS:
-        return 0.25
-    if is_valid_jericho:
-        return 1.5
-    if action.startswith(HIGH_PRIORITY_VERBS):
-        return 1.2
-    return 1.0
-
-
-def select_puct_action(state_key, s_vec, legal_actions, valid_set):
-    n_s = state_visit_counts[state_key] + 1
-    sqrt_n_s = math.sqrt(n_s)
-
-    a_vecs = torch.stack([hash_text(a, ACTION_DIM) for a in legal_actions]).to(DEVICE)
-    s_batch = s_vec.to(DEVICE).unsqueeze(0).expand(len(legal_actions), -1)
-
-    with torch.no_grad():
-        q_vals = q_net(s_batch, a_vecs).cpu().tolist()
-
-    best_action = legal_actions[0]
-    best_score = float("-inf")
-
-    for action, q_val in zip(legal_actions, q_vals):
-        n_sa = visit_counts[(state_key, action)]
-        prior = action_prior(action, is_valid_jericho=(action in valid_set))
-        u_val = C_PUCT * prior * (sqrt_n_s / (1.0 + n_sa))
-        puct_score = q_val + u_val
-        if puct_score > best_score:
-            best_score = puct_score
-            best_action = action
-
-    return best_action
-
-
-def train_dqn_step():
-    if len(replay_buffer) < BATCH_SIZE:
-        return
-
-    batch = random.sample(replay_buffer, BATCH_SIZE)
-    s_vecs, a_vecs, rewards, next_s_vecs, next_a_vecs_list, dones, mc_returns = zip(*batch)
-
-    s_batch = torch.stack(s_vecs).to(DEVICE)
-    a_batch = torch.stack(a_vecs).to(DEVICE)
-    r_batch = torch.tensor(rewards, dtype=torch.float32, device=DEVICE)
-    d_batch = torch.tensor(dones, dtype=torch.float32, device=DEVICE)
-    mc_batch = torch.tensor(mc_returns, dtype=torch.float32, device=DEVICE)
-
-    q_preds = q_net(s_batch, a_batch)
-
-    with torch.no_grad():
-        max_next_qs = torch.zeros(BATCH_SIZE, dtype=torch.float32, device=DEVICE)
-        for i in range(BATCH_SIZE):
-            if not dones[i] and next_a_vecs_list[i] is not None:
-                ns = next_s_vecs[i].to(DEVICE).unsqueeze(0).expand(next_a_vecs_list[i].size(0), -1)
-                na = next_a_vecs_list[i].to(DEVICE)
-                max_next_qs[i] = target_net(ns, na).max()
-        td_targets = r_batch + GAMMA * (1.0 - d_batch) * max_next_qs
-        targets = (1.0 - MC_BLEND) * td_targets + MC_BLEND * mc_batch
-
-    loss = loss_fn(q_preds, targets)
-    optimizer.zero_grad()
-    loss.backward()
-    nn.utils.clip_grad_norm_(q_net.parameters(), 1.0)
-    optimizer.step()
-
-
-def _state_to_bytes_key(state_obj):
-    if isinstance(state_obj, tuple):
-        return str(state_obj).encode("utf-8", errors="ignore")
-    if hasattr(state_obj, "tobytes"):
-        return state_obj.tobytes()
-    return str(state_obj).encode("utf-8", errors="ignore")
-
-
-def select_frontier_checkpoint():
-    if not state_checkpoint_buffer:
-        return None
-
-    weights = []
-    for entry in state_checkpoint_buffer:
-        score = entry[2] if len(entry) >= 3 else 0
-        s_key = entry[3] if len(entry) >= 4 else get_room_key(entry[1])
-        visits = checkpoint_visit_counts[s_key]
-        score_weight = max(1.0, (score / 25.0) ** 2)
-        novelty_weight = 1.0 / (1.0 + visits)
-        weights.append(score_weight * novelty_weight)
-
-    chosen = random.choices(state_checkpoint_buffer, weights=weights, k=1)[0]
-    s_key = chosen[3] if len(chosen) >= 4 else get_room_key(chosen[1])
-    checkpoint_visit_counts[s_key] += 1
-    return chosen
-
-
-def record_checkpoint(env, obs_text, score, state_key, force=False):
-    if not hasattr(env, "get_state"):
-        return
-    try:
-        current_state = env.get_state()
-    except Exception:
-        return
-
-    state_bytes_key = _state_to_bytes_key(current_state)
-    if state_bytes_key in state_checkpoint_keys:
-        return
-
-    existing_state_keys = {
-        (e[3] if len(e) >= 4 else get_room_key(e[1])) for e in state_checkpoint_buffer
-    }
-    if not force and state_key in existing_state_keys:
-        return
-
-    state_checkpoint_buffer.append((current_state, obs_text, score, state_key))
-    state_checkpoint_keys.add(state_bytes_key)
-
-    if len(state_checkpoint_buffer) > MAX_FRONTIER_CHECKPOINTS:
-        state_checkpoint_buffer.sort(key=lambda e: e[2], reverse=True)
-        tail = state_checkpoint_buffer[ELITE_CHECKPOINTS:]
-        evict_offset = max(
-            range(len(tail)),
-            key=lambda i: checkpoint_visit_counts[
-                tail[i][3] if len(tail[i]) >= 4 else get_room_key(tail[i][1])
-            ],
-        )
-        evicted = state_checkpoint_buffer.pop(ELITE_CHECKPOINTS + evict_offset)
-        state_checkpoint_keys.discard(_state_to_bytes_key(evicted[0]))
-
-
-def save_training_state(filepath, episode, total_steps, visited_rooms, global_best_score, snapshot_best_score):
-    payload = {
-        "episode": episode,
-        "total_steps": total_steps,
-        "q_net": q_net.state_dict(),
-        "target_net": target_net.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "visit_counts": dict(visit_counts),
-        "state_visit_counts": dict(state_visit_counts),
-        "state_checkpoint_buffer": state_checkpoint_buffer,
-        "visited_rooms": visited_rooms,
-        "visited_state_keys": visited_state_keys,
-        "room_action_map": {k: set(v) for k, v in room_action_map.items()},
-        "global_best_score": global_best_score,
-        "snapshot_best_score": snapshot_best_score,
-    }
-    tmp_path = filepath + ".tmp"
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, filepath)
-
-
-def load_training_state(filepath):
-    global visit_counts, state_visit_counts, state_checkpoint_buffer
-    global state_checkpoint_keys, visited_state_keys, room_action_map
-
-    if not os.path.exists(filepath):
-        return 0, 0, set(), 0, 0
-
-    payload = torch.load(filepath, map_location=DEVICE, weights_only=False)
-    q_net.load_state_dict(payload["q_net"])
-    target_net.load_state_dict(payload["target_net"])
-    optimizer.load_state_dict(payload["optimizer"])
-
-    visit_counts = defaultdict(int, payload.get("visit_counts", {}))
-    state_visit_counts = defaultdict(int, payload.get("state_visit_counts", {}))
-    visited_state_keys = set(payload.get("visited_state_keys", set()))
-    room_action_map = defaultdict(
-        set,
-        {k: set(v) for k, v in payload.get("room_action_map", {}).items()},
-    )
-    state_checkpoint_buffer = payload.get("state_checkpoint_buffer", [])
-    state_checkpoint_keys = {
-        _state_to_bytes_key(entry[0]) for entry in state_checkpoint_buffer
-    }
-    last_episode = payload.get("episode", 0)
-    total_steps = payload.get("total_steps", 0)
-    visited_rooms = set(payload.get("visited_rooms", set()))
-    global_best_score = min(MAX_POSSIBLE_SCORE, payload.get("global_best_score", 0))
-    snapshot_best_score = min(
-        MAX_POSSIBLE_SCORE,
-        payload.get("snapshot_best_score", max([e[2] for e in state_checkpoint_buffer], default=global_best_score)),
-    )
-
-    return last_episode, total_steps, visited_rooms, global_best_score, snapshot_best_score
-
-
-def save_walkthrough(filepath, label, score, episode, action_history):
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(f"# {label}: {score} (Episode {episode})\n")
-        for act in action_history:
-            f.write(f"{act}\n")
-
-
-def train_agent():
-    env = FrotzEnv(ROM_PATH, seed=-1)
-    print(f"Using device: {DEVICE}", flush=True)
-
-    last_episode, total_steps, visited_rooms, global_best_score, snapshot_best_score = load_training_state(CHECKPOINT_FILE)
-    start_episode = last_episode + 1
-    end_episode = last_episode + ADDITIONAL_EPISODES
-
-    if last_episode > 0:
-        print(
-            f"Resumed DQN from {CHECKPOINT_FILE} at episode {start_episode} | "
-            f"Mapped Rooms: {len(visited_rooms)} | Action Space: {get_action_space_size()} | "
-            f"Checkpoints: {len(state_checkpoint_buffer)} | "
-            f"Clean Best: {global_best_score} | Snap Best: {snapshot_best_score}",
-            flush=True,
-        )
-    else:
-        print(
-            f"No DQN checkpoint found. Starting fresh for {ADDITIONAL_EPISODES:,} episodes.",
-            flush=True,
-        )
-
-    episode = start_episode
-    try:
-        for episode in range(start_episode, end_episode + 1):
-            obs_text = extract_obs_text(env.reset())
-            episode_score = get_current_score(env, 0, 0)
-            if episode_score > global_best_score:
-                global_best_score = episode_score
-
-            action_history = []
-            episode_trajectory = []
-            episode_scored_actions = set()
-            restored_from_snapshot = False
-
-            if state_checkpoint_buffer and random.random() < 0.55:
-                chosen = select_frontier_checkpoint()
-                if chosen is not None:
-                    saved_state, saved_obs, saved_score = chosen[0], chosen[1], chosen[2]
-                    if 0 <= saved_score <= MAX_POSSIBLE_SCORE:
-                        try:
-                            env.set_state(saved_state)
-                            obs_text = saved_obs
-                            episode_score = get_current_score(env, saved_score, saved_score)
-                            restored_from_snapshot = True
-                        except Exception:
-                            pass
-
-            epsilon = get_epsilon(episode - start_episode)
-            recent_actions = deque(maxlen=4)
-            episode_seen_states = set()
-            steps_without_novelty = 0
-            step = 0
-
-            for step in range(MAX_STEPS):
-                state_key = get_state_key(env, obs_text)
-                curr_room_key = get_room_key(obs_text)
-                s_vec = hash_text(state_key, STATE_DIM)
-                legal_actions, valid_set = get_actions_for_state(env, state_key, room_key=curr_room_key)
-
-                if random.random() < epsilon:
-                    action = random.choice(legal_actions)
-                else:
-                    action = select_puct_action(state_key, s_vec, legal_actions, valid_set)
-
-                recent_actions.append(action)
-                is_looping = (
-                    len(recent_actions) == 4
-                    and recent_actions[0] == recent_actions[2]
-                    and recent_actions[1] == recent_actions[3]
-                )
-                if is_looping:
-                    action = random.choice(legal_actions)
-
-                a_vec = hash_text(action, ACTION_DIM)
-                state_visit_counts[state_key] += 1
-                visit_counts[(state_key, action)] += 1
-
-                action_history.append(action)
-                next_obs, step_score, done, _ = env.step(action)
-                next_obs_text = extract_obs_text(next_obs)
-                new_score = get_current_score(env, step_score, episode_score)
-
-                next_state_key = get_state_key(env, next_obs_text)
-                next_s_vec = hash_text(next_state_key, STATE_DIM)
-                room_key = get_room_key(next_obs_text)
-
-                intrinsic_reward = 0.0
-                is_new_room = room_key not in visited_rooms
-                is_new_state = next_state_key not in visited_state_keys
-
-                if is_new_room:
-                    visited_rooms.add(room_key)
-                    intrinsic_reward = 0.5
-                    steps_without_novelty = 0
-                elif is_new_state:
-                    visited_state_keys.add(next_state_key)
-                    intrinsic_reward = 0.2
-                    steps_without_novelty = 0
-                elif next_state_key not in episode_seen_states:
-                    episode_seen_states.add(next_state_key)
-                    steps_without_novelty = 0
-                else:
-                    steps_without_novelty += 1
-
-                score_delta = new_score - episode_score
-                if score_delta != 0:
-                    steps_without_novelty = 0
-
-                if score_delta > 0 and (state_key, action) not in episode_scored_actions:
-                    episode_scored_actions.add((state_key, action))
-                    score_reward = score_delta * 1.0      # Rescaled for stable DQN gradients
-                elif score_delta < 0:
-                    score_reward = score_delta * 1.0
-                else:
-                    score_reward = 0.0
-
-                death_penalty = (
-                    -5.0
-                    if (done and step < MAX_STEPS - 1 and new_score < MAX_POSSIBLE_SCORE)
-                    else 0.0
-                )
-                reward = score_reward + intrinsic_reward + death_penalty
-
-                next_legal, _ = get_actions_for_state(env, next_state_key, room_key=room_key)
-                next_a_vecs = (
-                    torch.stack([hash_text(a, ACTION_DIM) for a in next_legal])
-                    if (next_legal and not done)
-                    else None
-                )
-                episode_trajectory.append((s_vec, a_vec, reward, next_s_vec, next_a_vecs, done))
-
-                total_steps += 1
-                if total_steps % TRAIN_EVERY_STEPS == 0:
-                    train_dqn_step()
-                if total_steps % TARGET_SYNC_STEPS == 0:
-                    target_net.load_state_dict(q_net.state_dict())
-
-                checkpoint_threshold = max(global_best_score, snapshot_best_score - 10)
-                if not restored_from_snapshot and new_score > global_best_score:
-                    global_best_score = new_score
-                    snapshot_best_score = max(snapshot_best_score, new_score)
-                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
-                    save_training_state(
-                        CHECKPOINT_FILE, episode, total_steps, visited_rooms,
-                        global_best_score, snapshot_best_score
-                    )
-                    save_walkthrough(WALKTHROUGH_FILE, "Best Clean Score", global_best_score, episode, action_history)
-                    print(
-                        f"*** NEW CLEAN BEST SCORE: {global_best_score} at Episode {episode} "
-                        f"(DQN Checkpoint saved) ***",
-                        flush=True,
-                    )
-                elif restored_from_snapshot and new_score > snapshot_best_score:
-                    snapshot_best_score = new_score
-                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=True)
-                    save_training_state(
-                        CHECKPOINT_FILE, episode, total_steps, visited_rooms,
-                        global_best_score, snapshot_best_score
-                    )
-                    save_walkthrough(SNAP_WALKTHROUGH_FILE, "Best Snapshot Score", snapshot_best_score, episode, action_history)
-                    print(
-                        f"*** NEW SNAPSHOT BEST SCORE: {snapshot_best_score} at Episode {episode} "
-                        f"(Elite Checkpoint saved) ***",
-                        flush=True,
-                    )
-                elif is_new_room and new_score >= checkpoint_threshold:
-                    record_checkpoint(env, next_obs_text, new_score, next_state_key, force=False)
-
-                episode_score = new_score
-                obs_text = next_obs_text
-
-                if done or steps_without_novelty >= NOVELTY_PATIENCE:
+        for episode in range(1, args.episodes + 1):
+            state = game.reset()
+            path = []
+            if best_score is None:
+                best_score = game.score
+            archive.offer(game, path)
+            explore = episode % 4 != 0 and len(archive.cells) > 1  # every 4th episode starts fresh
+            if explore:
+                cell = archive.sample()
+                state, path = game.restore(cell["snap"]), list(cell["path"])
+
+            actions = game.actions()
+            visited = set()
+            for _ in range(args.max_steps):
+                # Random moves from archived places find new ground; the network learns from them
+                # off-policy. Fresh starts follow the network (epsilon-greedy).
+                i = agent.act(state, actions, 1.0 if explore else epsilon)
+                action = actions[i]
+                next_state, delta, done = game.step(action)
+                path.append(action)
+
+                key = (game.situation, game.carried)
+                bonus = 0.0
+                if key not in visited:  # first time this episode; fades with familiarity
+                    visited.add(key)
+                    seen[key] += 1
+                    bonus = NOVELTY_BONUS / math.sqrt(seen[key])
+                reward = delta / 5 + bonus - 0.01 - (2.0 if done else 0.0)
+
+                next_actions = actions if done else game.actions()
+                agent.remember((state, tokens("act", action), reward, next_state,
+                                [tokens("act", a) for a in next_actions], done), delta != 0)
+                agent.learn()
+                state, actions = next_state, next_actions
+
+                if game.score > best_score:
+                    best_score, best_path = game.score, list(path)
+                    (out / "best.txt").write_text("\n".join(best_path) + "\n")
+                    print(f"  new best score {best_score} in {len(path)} moves", flush=True)
+                if done:
                     break
+                archive.offer(game, path)
 
-            G = 0.0
-            for s_v, a_v, r_v, ns_v, na_v, d_v in reversed(episode_trajectory):
-                G = r_v + GAMMA * G
-                replay_buffer.append((s_v, a_v, r_v, ns_v, na_v, d_v, G))
-
-            if episode % 50 == 0:
-                print(
-                    f"[EPISODE {episode}] | Mapped Rooms: {len(visited_rooms)} | "
-                    f"Action Space: {get_action_space_size()} | "
-                    f"Checkpoints: {len(state_checkpoint_buffer)} | Replay: {len(replay_buffer)} | "
-                    f"Score: {episode_score} | CleanBest: {global_best_score} | "
-                    f"SnapBest: {snapshot_best_score} | Eps: {epsilon:.3f} | Steps: {step + 1}",
-                    flush=True,
-                )
-
-            if episode % SAVE_EVERY_EPISODES == 0:
-                save_training_state(
-                    CHECKPOINT_FILE, episode, total_steps, visited_rooms,
-                    global_best_score, snapshot_best_score
-                )
-
+            scores.append(game.score)
+            epsilon = max(args.epsilon_min, epsilon * args.epsilon_decay)
+            if episode % 10 == 0:
+                torch.save(agent.q.state_dict(), out / "model.pt")
+                print(f"episode {episode} | best {best_score} | avg end score {sum(scores)/len(scores):.1f}"
+                      f" | rooms {len({c['situation'][0] for c in archive.cells.values()})} | cells {len(archive.cells)} | eps {epsilon:.2f}"
+                      f" | {time.time() - start_time:.0f}s", flush=True)
+            if args.minutes and time.time() - start_time > args.minutes * 60:
+                break
     except KeyboardInterrupt:
-        print("\nInterrupted by user! Saving DQN checkpoint before exit...", flush=True)
-        save_training_state(
-            CHECKPOINT_FILE, episode, total_steps, visited_rooms,
-            global_best_score, snapshot_best_score
-        )
-        print(f"Saved cleanly at episode {episode} to {CHECKPOINT_FILE}.", flush=True)
+        print("\nStopping early; saving.")
+    torch.save(agent.q.state_dict(), out / "model.pt")
+    return best_score, best_path
+
+
+def play(game, agent, steps, replay=None, verbose=True):
+    """Replay a recorded route, or play the learned policy greedily."""
+    state = game.reset()
+    best = game.score
+    for n, action in enumerate(replay if replay is not None else [None] * steps, 1):
+        if action is None:
+            actions = game.actions()
+            action = actions[agent.act(state, actions, 0.0)]
+        state, _, done = game.step(action)
+        best = max(best, game.score)
+        if verbose:
+            print(f"{n}. > {action}   [score {game.score}]\n{game.obs.strip()}\n")
+        if done:
+            break
+    return game.score, best
+
+
+def find_game(path):
+    for p in [path] if path else ["advent.z5", "Advent.z5"]:
+        if Path(p).expanduser().is_file():
+            return Path(p).expanduser()
+    raise SystemExit("Game file not found. Pass --game-path /path/to/advent.z5")
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--game-path")
+    p.add_argument("--episodes", type=int, default=20000)
+    p.add_argument("--max-steps", type=int, default=50, help="moves per training episode")
+    p.add_argument("--minutes", type=float, default=0, help="stop training after this long (0 = no limit)")
+    p.add_argument("--walkthrough-steps", type=int, default=100)
+    p.add_argument("--epsilon-min", type=float, default=0.1)
+    p.add_argument("--epsilon-decay", type=float, default=0.99)
+    p.add_argument("--seed", type=int, default=5, help="game and training random seed")
+    p.add_argument("--out", default="runs", help="where to write model.pt and best.txt")
+    p.add_argument("--replay", metavar="FILE", help="replay a saved best.txt (same --seed) and exit")
+    p.add_argument("--smoke-test", action="store_true", help="check the environment and exit")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(1)  # these nets are tiny; extra threads only add overhead
+    game = Game(find_game(args.game_path), args.seed)
+
+    if args.smoke_test:
+        game.reset()
+        print(game.obs.strip(), f"\nScore: {game.score}\nLegal actions: {game.actions()}")
+        return
+
+    agent = Agent("cuda" if torch.cuda.is_available() else "cpu")
+    if args.replay:
+        play(game, agent, 0, replay=Path(args.replay).read_text().splitlines())
+        return
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    start_score = game.reset() and game.score
+    best_score, best_path = train(game, agent, args, out)
+
+    print("\n--- BEST ROUTE FOUND DURING TRAINING ---\n")
+    if best_path:
+        play(game, agent, 0, replay=best_path)
+    final, peak = play(game, agent, args.walkthrough_steps, verbose=False)
+    print(f"Starting score: {start_score} | best route: {best_score} | "
+          f"greedy policy: ends {final}, peaks {peak} (out of 350)")
 
 
 if __name__ == "__main__":
-    train_agent()
+    main()
