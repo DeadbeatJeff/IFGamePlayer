@@ -2,8 +2,11 @@
 import argparse
 import collections
 import math
+import os
+import pickle
 import random
 import re
+import signal
 import time
 import zlib
 from pathlib import Path
@@ -192,19 +195,65 @@ class Archive:
         return cell
 
 
-def train(game, agent, args, out):
-    archive = Archive()
-    seen = collections.Counter()
-    best_score, best_path = None, []
-    scores = collections.deque(maxlen=20)
-    epsilon, start_time = 1.0, time.time()
+def new_progress():
+    return {"episode": 0, "epsilon": 1.0, "best_score": None, "best_path": [],
+            "archive": Archive(), "seen": collections.Counter(),
+            "scores": collections.deque(maxlen=20)}
 
+
+def save_checkpoint(path, game, agent, progress, seed):
+    """Everything needed to carry on. Written to a temporary file first, then swapped in."""
+    data = {"seed": seed, "progress": progress,
+            "q": agent.q.state_dict(), "target": agent.target.state_dict(),
+            "optim": agent.optim.state_dict(),
+            "replay": agent.replay, "priority": agent.priority,
+            "valid_cache": game.valid_cache, "portable": game.portable,
+            "rng": random.getstate(), "torch_rng": torch.get_rng_state()}
+    tmp = path.with_suffix(".tmp")
+    torch.save(data, tmp)
+    os.replace(tmp, path)
+
+
+def load_checkpoint(path, game, agent, seed):
+    # Unpickles arbitrary objects, so only resume from checkpoints you made yourself.
+    device = next(agent.q.parameters()).device
+    data = torch.load(path, map_location=device, weights_only=False)
+    if data["seed"] != seed:
+        raise SystemExit(f"This checkpoint was made with --seed {data['seed']}; use the same one.")
+    agent.q.load_state_dict(data["q"])
+    agent.target.load_state_dict(data["target"])
+    agent.optim.load_state_dict(data["optim"])
+    agent.replay, agent.priority = data["replay"], data["priority"]
+    game.valid_cache, game.portable = data["valid_cache"], data["portable"]
+    random.setstate(data["rng"])
+    torch.set_rng_state(data["torch_rng"].cpu())
+    return data["progress"]
+
+
+def train(game, agent, args, out, progress):
+    """Returns True if the user asked it to stop."""
+    archive, seen, scores = progress["archive"], progress["seen"], progress["scores"]
+    start_time = time.time()
+    stop = []
+    main_pid = os.getpid()
+
+    def request_stop(signum, frame):
+        if os.getpid() != main_pid:  # Jericho's helper processes inherit this handler
+            return
+        if stop:  # second Ctrl-C: give up immediately, keeping the last periodic save
+            raise KeyboardInterrupt
+        stop.append(signum)
+        print("\nStopping after this move, then saving...", flush=True)
+
+    old_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        for episode in range(1, args.episodes + 1):
+        for episode in range(progress["episode"] + 1, args.episodes + 1):
+            if stop or (args.minutes and time.time() - start_time > args.minutes * 60):
+                break
             state = game.reset()
             path = []
-            if best_score is None:
-                best_score = game.score
+            if progress["best_score"] is None:
+                progress["best_score"] = game.score
             archive.offer(game, path)
             explore = episode % 4 != 0 and len(archive.cells) > 1  # every 4th episode starts fresh
             if explore:
@@ -216,7 +265,7 @@ def train(game, agent, args, out):
             for _ in range(args.max_steps):
                 # Random moves from archived places find new ground; the network learns from them
                 # off-policy. Fresh starts follow the network (epsilon-greedy).
-                i = agent.act(state, actions, 1.0 if explore else epsilon)
+                i = agent.act(state, actions, 1.0 if explore else progress["epsilon"])
                 action = actions[i]
                 next_state, delta, done = game.step(action)
                 path.append(action)
@@ -235,27 +284,35 @@ def train(game, agent, args, out):
                 agent.learn()
                 state, actions = next_state, next_actions
 
-                if game.score > best_score:
-                    best_score, best_path = game.score, list(path)
-                    (out / "best.txt").write_text("\n".join(best_path) + "\n")
-                    print(f"  new best score {best_score} in {len(path)} moves", flush=True)
+                if game.score > progress["best_score"]:
+                    progress["best_score"], progress["best_path"] = game.score, list(path)
+                    (out / "best.txt").write_text("\n".join(path) + "\n")
+                    print(f"  new best score {game.score} in {len(path)} moves", flush=True)
                 if done:
                     break
                 archive.offer(game, path)
+                if stop:
+                    break
 
+            if stop:  # the unfinished episode is not counted
+                break
+            progress["episode"] = episode
             scores.append(game.score)
-            epsilon = max(args.epsilon_min, epsilon * args.epsilon_decay)
+            progress["epsilon"] = max(args.epsilon_min, progress["epsilon"] * args.epsilon_decay)
             if episode % 10 == 0:
                 torch.save(agent.q.state_dict(), out / "model.pt")
-                print(f"episode {episode} | best {best_score} | avg end score {sum(scores)/len(scores):.1f}"
-                      f" | rooms {len({c['situation'][0] for c in archive.cells.values()})} | cells {len(archive.cells)} | eps {epsilon:.2f}"
+                print(f"episode {episode} | best {progress['best_score']} | avg end score {sum(scores)/len(scores):.1f}"
+                      f" | rooms {len({c['situation'][0] for c in archive.cells.values()})} | cells {len(archive.cells)} | eps {progress['epsilon']:.2f}"
                       f" | {time.time() - start_time:.0f}s", flush=True)
-            if args.minutes and time.time() - start_time > args.minutes * 60:
-                break
-    except KeyboardInterrupt:
-        print("\nStopping early; saving.")
-    torch.save(agent.q.state_dict(), out / "model.pt")
-    return best_score, best_path
+            if episode % args.save_every == 0:
+                save_checkpoint(out / "checkpoint.pt", game, agent, progress, args.seed)
+        save_checkpoint(out / "checkpoint.pt", game, agent, progress, args.seed)
+        torch.save(agent.q.state_dict(), out / "model.pt")
+        print(f"Saved at episode {progress['episode']} to {out}/checkpoint.pt")
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+    return bool(stop)
 
 
 def play(game, agent, steps, replay=None, verbose=True):
@@ -293,6 +350,8 @@ def parse_args():
     p.add_argument("--epsilon-decay", type=float, default=0.99)
     p.add_argument("--seed", type=int, default=5, help="game and training random seed")
     p.add_argument("--out", default="runs", help="where to write model.pt and best.txt")
+    p.add_argument("--resume", action="store_true", help="continue from the checkpoint in --out")
+    p.add_argument("--save-every", type=int, default=25, help="episodes between checkpoints")
     p.add_argument("--replay", metavar="FILE", help="replay a saved best.txt (same --seed) and exit")
     p.add_argument("--smoke-test", action="store_true", help="check the environment and exit")
     return p.parse_args()
@@ -317,8 +376,20 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    checkpoint = out / "checkpoint.pt"
+    if args.resume:
+        if not checkpoint.exists():
+            raise SystemExit(f"Nothing to resume: {checkpoint} does not exist.")
+        progress = load_checkpoint(checkpoint, game, agent, args.seed)
+        print(f"Resuming after episode {progress['episode']}, best score {progress['best_score']}")
+    elif checkpoint.exists() or (out / "best.txt").exists():
+        raise SystemExit(f"{out}/ already holds results. Add --resume, or choose another --out.")
+    else:
+        progress = new_progress()
     start_score = game.reset() and game.score
-    best_score, best_path = train(game, agent, args, out)
+    if train(game, agent, args, out, progress):
+        return
+    best_score, best_path = progress["best_score"], progress["best_path"]
 
     print("\n--- BEST ROUTE FOUND DURING TRAINING ---\n")
     if best_path:

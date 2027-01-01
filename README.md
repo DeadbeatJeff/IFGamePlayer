@@ -25,6 +25,7 @@ python -m spacy download en_core_web_sm
 ```bash
 python main.py --game-path advent.z5 --smoke-test   # check the setup
 python main.py --game-path advent.z5 --minutes 60   # train (Ctrl-C stops and saves)
+python main.py --game-path advent.z5 --resume       # carry on where it left off
 python main.py --game-path advent.z5 --replay runs/best.txt
 ```
 
@@ -36,7 +37,7 @@ python main.py --game-path advent.z5 --replay runs/best.txt
 | `--seed` | Game and training seed (use the same one for `--replay`) | 5 |
 | `--out` | Folder for `model.pt` and `best.txt` | `runs` |
 
-`best.txt` is written only once the score rises above the starting 36. Training does not resume from `model.pt`.
+`best.txt` is written only once the score rises above the starting 36. A checkpoint is saved every 25 episodes (`--save-every`) and on Ctrl-C. Only resume from checkpoints you made yourself.
 
 ## 📜 License
 
